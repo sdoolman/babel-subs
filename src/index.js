@@ -206,9 +206,9 @@ const TRANSLATING_STATUS_SRT =
   "1\r\n" +
   "00:00:00,000 --> 04:00:00,000\r\n" +
   "\u200Fמתרגם כתוביות לעברית...\u200F\r\n" +
-  "\u200Fהמתן כ-45 שניות ובחר שוב בכתובית.\u200F\r\n";
+  "\u200Fהמתן כ-35 שניות ובחר שוב בכתובית.\u200F\r\n";
 
-const FOREGROUND_RACE_MS = 8000;
+const FOREGROUND_RACE_MS = 10000;
 
 /**
  * Handle `/ai-sub/:token.srt`
@@ -335,8 +335,8 @@ async function getOrTranslateHebrewSrt(origin, sourceInfo, env, ctx, isBackgroun
     try {
       const rawEnglishSrt = await downloadEnglishSrt(sourceInfo, env);
       const result = await adaptSrtToHebrew(rawEnglishSrt, env, {
-        isBackgroundFullPass,
-        timeBudgetMs: 28000,
+        isBackgroundFullPass: false,
+        timeBudgetMs: 32000,
       });
 
       if (result.translatedCuesCount > 0) {
