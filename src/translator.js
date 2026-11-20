@@ -50,13 +50,13 @@ function hasTranslatableWords(text) {
  * - Snaps batch boundaries to natural scene breaks (gaps >= 2500ms between consecutive cues) within
  *   the last 20% of the batch so conversations aren't split mid-sentence.
  */
-export function partitionIntoSceneBatches(cues, preferredBatchSize = 80, maxBatches = 24) {
+export function partitionIntoSceneBatches(cues, preferredBatchSize = 45, maxBatches = 35) {
   if (cues.length === 0) return [];
 
   // Dynamically adapt batch size to content length so `batches.length <= maxBatches`
   const adaptiveSize = Math.max(
     preferredBatchSize,
-    Math.min(115, Math.ceil(cues.length / maxBatches))
+    Math.min(100, Math.ceil(cues.length / maxBatches))
   );
 
   const batches = [];
@@ -97,8 +97,8 @@ export function partitionIntoSceneBatches(cues, preferredBatchSize = 80, maxBatc
  */
 export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
   const model = options.model || env?.AI_MODEL || DEFAULT_MODEL;
-  const preferredBatchSize = parseInt(options.batchSize || env?.BATCH_SIZE || "80", 10);
-  const maxConcurrency = parseInt(options.maxConcurrency || env?.MAX_CONCURRENT_BATCHES || "25", 10);
+  const preferredBatchSize = parseInt(options.batchSize || env?.BATCH_SIZE || "45", 10);
+  const maxConcurrency = parseInt(options.maxConcurrency || env?.MAX_CONCURRENT_BATCHES || "35", 10);
   const singleLineMaxLength = parseInt(
     options.singleLineMaxLength || env?.SINGLE_LINE_MAX_LENGTH || "42",
     10
@@ -155,7 +155,7 @@ export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
   }
 
   // 3. Partition unique translatable cues into content-adaptive scene batches
-  const batches = partitionIntoSceneBatches(uniqueCuesToTranslate, preferredBatchSize, 24);
+  const batches = partitionIntoSceneBatches(uniqueCuesToTranslate, preferredBatchSize, 35);
 
   // 4. Execute all batches in a single parallel wave (`Promise.all`)
   const timeBudgetMs = options.timeBudgetMs || 26000;
@@ -251,18 +251,20 @@ async function translateBatchWithGemma(batch, env, model) {
   // Adapt max_tokens to batch size (~22 tokens per Hebrew subtitle line, minimum 1024, max 4096)
   const dynamicMaxTokens = Math.min(4096, Math.max(1024, batch.length * 28));
 
-  const response = await env.AI.run(model, {
+  const aiPayload = {
     messages: [
       { role: "system", content: SYSTEM_PROMPT },
       { role: "user", content: userPrompt },
     ],
     temperature: 0.2,
     max_tokens: dynamicMaxTokens,
-    reasoning_effort: "none",
-    chat_template_kwargs: {
-      enable_thinking: false,
-    },
-  });
+  };
+  if (model.includes("gemma-4")) {
+    aiPayload.reasoning_effort = "none";
+    aiPayload.chat_template_kwargs = { enable_thinking: false };
+  }
+
+  const response = await env.AI.run(model, aiPayload);
 
   const rawOutput =
     typeof response === "string"

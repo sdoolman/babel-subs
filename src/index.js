@@ -26,7 +26,7 @@ import { adaptSrtToHebrew } from "./translator.js";
 
 const ADDON_MANIFEST = {
   id: "community.hebrew-ai-subs.v3",
-  version: "3.2.0",
+  version: "3.3.0",
   name: "idk subs (Gemma 4 + SubtitleEdit)",
   description:
     "AI-adapted Israeli Hebrew subtitles powered by Cloudflare Workers AI (Gemma 4 26B-A4B) & Nikse SubtitleEdit (libse).",
@@ -202,9 +202,22 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
   );
 }
 
+const TRANSLATING_STATUS_SRT =
+  "1\r\n" +
+  "00:00:00,000 --> 04:00:00,000\r\n" +
+  "\u200Fמתרגם כתוביות לעברית...\u200F\r\n" +
+  "\u200Fהמתן כ-45 שניות ובחר שוב בכתובית.\u200F\r\n";
+
+const FOREGROUND_RACE_MS = 8000;
+
 /**
  * Handle `/ai-sub/:token.srt`
  * Triggered ONLY when the user selects one of our subtitle tracks in Stremio!
+ * - Cache hit (Memory / KV / Edge): returns complete `.srt` immediately (< 0.3s).
+ * - Cache miss: starts full background translation via `ctx.waitUntil(...)` and races it
+ *   for 8 seconds. If still translating at 8s, returns a non-cacheable (`no-store`) Hebrew
+ *   "Translating..." status `.srt` so Stremio never silently times out, and the user can
+ *   re-select the track ~45–60s later to load the cached full subtitle.
  */
 async function handleSrtDownload(url, token, env, ctx) {
   const sourceInfo = decodeSubtitleToken(token);
@@ -216,7 +229,7 @@ async function handleSrtDownload(url, token, env, ctx) {
   }
 
   try {
-    const { srt, isComplete } = await getOrTranslateHebrewSrt(
+    const translationPromise = getOrTranslateHebrewSrt(
       url.origin,
       sourceInfo,
       env,
@@ -224,12 +237,32 @@ async function handleSrtDownload(url, token, env, ctx) {
       true
     );
 
-    return new Response(srt, {
+    const raceResult = await Promise.race([
+      translationPromise.then((res) => ({ status: "done", ...res })),
+      new Promise((resolve) =>
+        setTimeout(() => resolve({ status: "pending" }), FOREGROUND_RACE_MS)
+      ),
+    ]);
+
+    if (raceResult.status === "pending") {
+      return new Response(TRANSLATING_STATUS_SRT, {
+        status: 200,
+        headers: {
+          ...CORS_HEADERS,
+          "Content-Type": "application/x-subrip; charset=utf-8",
+          "Cache-Control": "no-store, no-cache, must-revalidate",
+          Pragma: "no-cache",
+          Expires: "0",
+        },
+      });
+    }
+
+    return new Response(raceResult.srt, {
       status: 200,
       headers: {
         ...CORS_HEADERS,
         "Content-Type": "application/x-subrip; charset=utf-8",
-        "Cache-Control": isComplete
+        "Cache-Control": raceResult.isComplete
           ? "public, max-age=31536000, immutable"
           : "no-store, no-cache, must-revalidate",
       },
@@ -346,6 +379,9 @@ async function getOrTranslateHebrewSrt(origin, sourceInfo, env, ctx, isBackgroun
   })();
 
   inFlightTranslations.set(cacheKeyId, jobPromise);
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(jobPromise.catch(() => {}));
+  }
   return await jobPromise;
 }
 
