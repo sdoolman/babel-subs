@@ -207,19 +207,16 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
 const TRANSLATING_STATUS_SRT =
   "1\r\n" +
   "00:00:00,000 --> 04:00:00,000\r\n" +
-  "\u200Fמתרגם כתוביות לעברית...\u200F\r\n" +
-  "\u200Fהמתן כ-35 שניות ובחר שוב בכתובית.\u200F\r\n";
-
-const FOREGROUND_RACE_MS = 10000;
+  "\u200F⏳ מתרגם כתוביות לעברית (idk-subs)...\u200F\r\n" +
+  "\u200Fהמתן 30 שניות, ואז כבה והדלק מחדש את הכתובית.\u200F\r\n";
 
 /**
  * Handle `/ai-sub/:token.srt`
  * Triggered ONLY when the user selects one of our subtitle tracks in Stremio!
- * - Cache hit (Memory / KV / Edge): returns complete `.srt` immediately (< 0.3s).
- * - Cache miss: starts full background translation via `ctx.waitUntil(...)` and races it
- *   for 8 seconds. If still translating at 8s, returns a non-cacheable (`no-store`) Hebrew
- *   "Translating..." status `.srt` so Stremio never silently times out, and the user can
- *   re-select the track ~45–60s later to load the cached full subtitle.
+ * - Cache hit (Memory / KV / Edge): returns complete `.srt` immediately (< 0.2s, zero player stall).
+ * - Cache miss: immediately kicks off background translation via `ctx.waitUntil(...)` and returns
+ *   a non-cacheable (`no-store`) Hebrew status `.srt` in ~0.1s so Stremio's video player never freezes
+ *   or restarts while waiting. Re-selecting the track ~30s later loads the cached full subtitle.
  */
 async function handleSrtDownload(url, token, env, ctx) {
   const sourceInfo = decodeSubtitleToken(token);
@@ -231,42 +228,30 @@ async function handleSrtDownload(url, token, env, ctx) {
   }
 
   try {
-    const translationPromise = getOrTranslateHebrewSrt(
-      url.origin,
-      sourceInfo,
-      env,
-      ctx,
-      true
-    );
-
-    const raceResult = await Promise.race([
-      translationPromise.then((res) => ({ status: "done", ...res })),
-      new Promise((resolve) =>
-        setTimeout(() => resolve({ status: "pending" }), FOREGROUND_RACE_MS)
-      ),
-    ]);
-
-    if (raceResult.status === "pending") {
-      return new Response(TRANSLATING_STATUS_SRT, {
+    // 1. Fast cache check (Memory -> KV -> Edge Cache)
+    const cachedSrt = await getCachedHebrewSrt(url.origin, sourceInfo.fileId, env);
+    if (cachedSrt) {
+      return new Response(cachedSrt, {
         status: 200,
         headers: {
           ...CORS_HEADERS,
           "Content-Type": "application/x-subrip; charset=utf-8",
-          "Cache-Control": "no-store, no-cache, must-revalidate",
-          Pragma: "no-cache",
-          Expires: "0",
+          "Cache-Control": "public, max-age=31536000, immutable",
         },
       });
     }
 
-    return new Response(raceResult.srt, {
+    // 2. Cache miss: start background translation immediately (coalesced by fileId) & return instant status SRT
+    startBackgroundTranslation(url.origin, sourceInfo, env, ctx);
+
+    return new Response(TRANSLATING_STATUS_SRT, {
       status: 200,
       headers: {
         ...CORS_HEADERS,
         "Content-Type": "application/x-subrip; charset=utf-8",
-        "Cache-Control": raceResult.isComplete
-          ? "public, max-age=31536000, immutable"
-          : "no-store, no-cache, must-revalidate",
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        Pragma: "no-cache",
+        Expires: "0",
       },
     });
   } catch (err) {
@@ -288,17 +273,14 @@ async function handleSrtDownload(url, token, env, ctx) {
 }
 
 /**
- * Coalesces concurrent requests for the same `fileId` and checks all 3 cache tiers:
- * Tier 1: Isolate Memory (`memorySrtCache`)
- * Tier 2: Cloudflare KV (`env.SUBS_KV`, if bound)
- * Tier 3: Cloudflare Global Edge Cache API (`caches.default`)
+ * Fast 3-tier cache lookup (Isolate Memory -> Cloudflare KV -> Edge Cache).
  */
-async function getOrTranslateHebrewSrt(origin, sourceInfo, env, ctx, isBackgroundFullPass = true) {
-  const cacheKeyId = `srt:v3:${sourceInfo.fileId}`;
+async function getCachedHebrewSrt(origin, fileId, env) {
+  const cacheKeyId = `srt:v3:${fileId}`;
 
   // Tier 1: Isolate in-memory cache
   if (memorySrtCache.has(cacheKeyId)) {
-    return { srt: memorySrtCache.get(cacheKeyId), isComplete: true };
+    return memorySrtCache.get(cacheKeyId);
   }
 
   // Tier 2: Cloudflare KV (if configured)
@@ -307,12 +289,12 @@ async function getOrTranslateHebrewSrt(origin, sourceInfo, env, ctx, isBackgroun
       const kvHit = await env.SUBS_KV.get(cacheKeyId);
       if (kvHit) {
         memorySrtCache.set(cacheKeyId, kvHit);
-        return { srt: kvHit, isComplete: true };
+        return kvHit;
       }
     } catch (_) {}
   }
 
-  // Tier 3: Cloudflare Global Edge Cache API (`caches.default` — free, built-in, zero config)
+  // Tier 3: Cloudflare Global Edge Cache API (`caches.default`)
   const edgeCacheUrl = `${origin}/__cache/${encodeURIComponent(cacheKeyId)}.srt`;
   const edgeCache = typeof caches !== "undefined" ? caches.default : null;
   if (edgeCache) {
@@ -322,23 +304,34 @@ async function getOrTranslateHebrewSrt(origin, sourceInfo, env, ctx, isBackgroun
         const text = await cachedResp.text();
         if (text) {
           memorySrtCache.set(cacheKeyId, text);
-          return { srt: text, isComplete: true };
+          return text;
         }
       }
     } catch (_) {}
   }
 
-  // Coalesce in-flight translation jobs
+  return null;
+}
+
+/**
+ * Starts a coalesced background translation via `ctx.waitUntil(...)` with a 25s budget
+ * so it completes and persists to KV + Edge Cache cleanly inside Cloudflare's 30s post-response limit.
+ */
+function startBackgroundTranslation(origin, sourceInfo, env, ctx) {
+  const cacheKeyId = `srt:v3:${sourceInfo.fileId}`;
   if (inFlightTranslations.has(cacheKeyId)) {
-    return await inFlightTranslations.get(cacheKeyId);
+    return inFlightTranslations.get(cacheKeyId);
   }
+
+  const edgeCacheUrl = `${origin}/__cache/${encodeURIComponent(cacheKeyId)}.srt`;
+  const edgeCache = typeof caches !== "undefined" ? caches.default : null;
 
   const jobPromise = (async () => {
     try {
       const rawEnglishSrt = await downloadEnglishSrt(sourceInfo, env);
       const result = await adaptSrtToHebrew(rawEnglishSrt, env, {
         isBackgroundFullPass: false,
-        timeBudgetMs: 32000,
+        timeBudgetMs: 25000,
       });
 
       if (result.translatedCuesCount > 0) {
@@ -348,7 +341,7 @@ async function getOrTranslateHebrewSrt(origin, sourceInfo, env, ctx, isBackgroun
         }
         memorySrtCache.set(cacheKeyId, result.srt);
 
-        const persistPromise = Promise.allSettled([
+        await Promise.allSettled([
           env?.SUBS_KV
             ? env.SUBS_KV.put(cacheKeyId, result.srt, {
                 expirationTtl: 60 * 60 * 24 * 90, // 90 days
@@ -366,12 +359,6 @@ async function getOrTranslateHebrewSrt(origin, sourceInfo, env, ctx, isBackgroun
               )
             : Promise.resolve(),
         ]);
-
-        if (ctx && typeof ctx.waitUntil === "function") {
-          ctx.waitUntil(persistPromise);
-        } else {
-          await persistPromise;
-        }
       }
 
       return result;
@@ -384,7 +371,7 @@ async function getOrTranslateHebrewSrt(origin, sourceInfo, env, ctx, isBackgroun
   if (ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(jobPromise.catch(() => {}));
   }
-  return await jobPromise;
+  return jobPromise;
 }
 
 /**
