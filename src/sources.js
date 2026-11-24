@@ -14,6 +14,8 @@
  *      are non-standard (and can pick or manually offset the closest master in Stremio).
  */
 
+import { fetchBackupCandidates } from "./providers.js";
+
 const DEFAULT_USER_AGENT = "trailerrs";
 const DEFAULT_OS_REST_BASE = "https://rest.opensubtitles.org";
 const DEFAULT_OS_STREMIO_BASE = "https://opensubtitles-v3.strem.io";
@@ -441,6 +443,16 @@ export async function findEnglishSubtitleOptions(reqContext, env = {}, maxOption
   }
 
   await Promise.allSettled(searchTasks);
+
+  // 4. Fallback-only backup providers (External Stremio addon via EXTERNAL_SUB_PROVIDER_URL + WatchSoMuch)
+  // Only triggered when primary OpenSubtitles returned 0 results -> 0ms overhead on normal titles!
+  if (candidates.length === 0) {
+    const backupCands = await fetchBackupCandidates(reqContext, env, debugSources);
+    if (backupCands.length > 0) {
+      candidates.push(...backupCands);
+    }
+  }
+
   reqContext.debugSources = debugSources;
 
   if (candidates.length === 0) return [];

@@ -38,6 +38,7 @@ FILES_TO_PUBLISH = [
     "src/index.js",
     "src/subedit.js",
     "src/sources.js",
+    "src/providers.js",
     "src/translator.js",
     "test/subedit.test.js",
     "scripts/deploy_cloudflare.py",
