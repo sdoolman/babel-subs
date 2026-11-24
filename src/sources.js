@@ -14,7 +14,7 @@
  *      are non-standard (and can pick or manually offset the closest master in Stremio).
  */
 
-import { fetchBackupCandidates } from "./providers.js";
+import { fetchBackupCandidates, extractSrtFromZip } from "./providers.js";
 
 const DEFAULT_USER_AGENT = "trailerrs";
 const DEFAULT_OS_REST_BASE = "https://rest.opensubtitles.org";
@@ -604,13 +604,27 @@ function buildOptionOutput(item, osUtf8DlBase, isExactMatch) {
  */
 export async function downloadEnglishSrt(sourceInfo, env = {}) {
   const userAgent = env?.OS_USER_AGENT || DEFAULT_USER_AGENT;
-  // 1. Primary: Stremio's UTF-8 OpenSubtitles mirror (`subs5.strem.io`)
+  // 1. Primary: Direct UTF-8 URL (OpenSubtitles `subs5.strem.io`, SubDL `.zip`, WatchSoMuch, or external addon)
   try {
-    const resp = await fetchWithTimeout(sourceInfo.downloadUrl, {}, 6000);
+    let dlUrl = sourceInfo.downloadUrl;
+    if (dlUrl && dlUrl.includes("dl.subdl.com") && env?.SUBDL_API_KEY && !dlUrl.includes("api_key=")) {
+      dlUrl += (dlUrl.includes("?") ? "&" : "?") + `api_key=${encodeURIComponent(env.SUBDL_API_KEY)}`;
+    }
+
+    const resp = await fetchWithTimeout(dlUrl, {}, 7000);
     if (resp.ok) {
-      const text = await resp.text();
-      if (text && text.includes("-->")) {
-        return text;
+      const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+      if (contentType.includes("zip") || /\.zip(?:\?|$)/i.test(dlUrl)) {
+        const buf = await resp.arrayBuffer();
+        const text = await extractSrtFromZip(buf, sourceInfo.season, sourceInfo.episode);
+        if (text && text.includes("-->")) {
+          return text;
+        }
+      } else {
+        const text = await resp.text();
+        if (text && text.includes("-->")) {
+          return text;
+        }
       }
     }
   } catch (_) {

@@ -159,6 +159,7 @@ def main():
         "main_module": "index.js",
         "compatibility_date": "2025-02-01",
         "bindings": bindings,
+        "keep_bindings": ["secret_text"],
     }
 
     body, content_type = build_multipart_body(metadata, MODULES)

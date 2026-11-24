@@ -23,7 +23,17 @@ export async function fetchBackupCandidates(reqContext, env = {}, debugSources =
   const tasks = [];
   const results = [];
 
-  // 1. Generic external Stremio-protocol subtitle addon(s) via `EXTERNAL_SUB_PROVIDER_URL`
+  // 1. SubDL official API v1 (when `SUBDL_API_KEY` Cloudflare Secret is configured)
+  if (env?.SUBDL_API_KEY) {
+    tasks.push(
+      fetchSubDlProvider(reqContext, env).then((cands) => {
+        results.push(...cands);
+        debugSources.subdlCount = cands.length;
+      })
+    );
+  }
+
+  // 2. Generic external Stremio-protocol subtitle addon(s) via `EXTERNAL_SUB_PROVIDER_URL`
   const externalRaw = (env?.EXTERNAL_SUB_PROVIDER_URL || "").trim();
   if (externalRaw) {
     const urls = externalRaw
@@ -40,7 +50,7 @@ export async function fetchBackupCandidates(reqContext, env = {}, debugSources =
     }
   }
 
-  // 2. Built-in zero-key backup providers (toggled via `BACKUP_PROVIDERS`, default "watchsomuch")
+  // 3. Built-in zero-key backup providers (toggled via `BACKUP_PROVIDERS`, default "watchsomuch")
   const enabledBackups = (env?.BACKUP_PROVIDERS ?? "watchsomuch")
     .split(",")
     .map((s) => s.trim().toLowerCase())
@@ -188,6 +198,148 @@ export async function fetchWatchSoMuchProvider(reqContext) {
   } catch (_) {
     return [];
   }
+}
+
+/**
+ * Official SubDL API v1 adapter (uses server-side `env.SUBDL_API_KEY` secret; never leaks key in URLs).
+ */
+export async function fetchSubDlProvider(reqContext, env) {
+  const { imdbId, season, episode } = reqContext;
+  const apiKey = env?.SUBDL_API_KEY;
+  if (!imdbId || !apiKey) return [];
+
+  try {
+    const params = new URLSearchParams({
+      api_key: apiKey,
+      imdb_id: imdbId,
+      languages: "EN",
+    });
+    if (season != null) params.set("season_number", String(season));
+    if (episode != null) params.set("episode_number", String(episode));
+
+    const url = `https://api.subdl.com/api/v1/subtitles?${params.toString()}`;
+    const resp = await fetchWithTimeout(url, { Accept: "application/json" }, 4500);
+    if (!resp.ok) return [];
+
+    const data = await resp.json();
+    if (!data?.status || !Array.isArray(data.subtitles)) return [];
+
+    const candidates = [];
+    for (const s of data.subtitles) {
+      if (!s.url) continue;
+      // Strip api_key from download URL so it is NEVER embedded in the public Stremio subtitle token!
+      const cleanPath = String(s.url).split("?")[0];
+      const downloadUrl = cleanPath.startsWith("http")
+        ? cleanPath
+        : `https://dl.subdl.com${cleanPath.startsWith("/") ? "" : "/"}${cleanPath}`;
+
+      const releaseName = (s.release_name || s.name || imdbId).replace(/\.(zip|srt)$/i, "").trim();
+      const epTag = season != null && episode != null ? `-s${season}e${episode}` : "";
+      const subId = `subdl-${shortHash(cleanPath)}${epTag}`;
+
+      candidates.push({
+        IDSubtitleFile: subId,
+        SubFileName: `${releaseName}.srt`,
+        MovieReleaseName: releaseName,
+        InfoReleaseGroup: "SubDL",
+        SubTSGroup: subId,
+        SubFormat: "srt",
+        SubLanguageID: "eng",
+        SubHearingImpaired: s.hi ? "1" : "0",
+        MatchedBy: "subdl",
+        DirectUtf8Url: downloadUrl,
+        ProviderLabel: "SubDL",
+      });
+
+      if (candidates.length >= 6) break;
+    }
+
+    return candidates;
+  } catch (_) {
+    return [];
+  }
+}
+
+/**
+ * Zero-dependency ZIP `.srt` extractor using Web `DecompressionStream("deflate-raw")`.
+ * Parses the ZIP Central Directory so it handles both single-subtitle ZIPs and full-season packs.
+ */
+export async function extractSrtFromZip(arrayBuffer, season = null, episode = null) {
+  const bytes = new Uint8Array(arrayBuffer);
+  const view = new DataView(arrayBuffer);
+
+  // Locate End of Central Directory (EOCD) signature `0x06054b50`
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, bytes.length - 65557);
+  for (let i = bytes.length - 22; i >= minOffset; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error("Invalid ZIP archive (missing EOCD).");
+  }
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+
+  const entries = [];
+  let pos = cdOffset;
+  const decoder = new TextDecoder("utf-8");
+
+  for (let i = 0; i < totalEntries && pos + 46 <= bytes.length; i++) {
+    if (view.getUint32(pos, true) !== 0x02014b50) break;
+    const compressionMethod = view.getUint16(pos + 10, true);
+    const compressedSize = view.getUint32(pos + 20, true);
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commentLen = view.getUint16(pos + 32, true);
+    const localHeaderOffset = view.getUint32(pos + 42, true);
+    const name = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
+
+    if (/\.srt$/i.test(name) && !name.startsWith("__MACOSX/") && !name.includes("/._")) {
+      entries.push({ name, compressionMethod, compressedSize, localHeaderOffset });
+    }
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+
+  if (entries.length === 0) {
+    throw new Error("ZIP archive contained no .srt subtitle files.");
+  }
+
+  // Pick the matching episode `.srt` if this is a TV season pack
+  let chosen = entries[0];
+  if (entries.length > 1 && season != null && episode != null) {
+    const sPad = String(season).padStart(2, "0");
+    const ePad = String(episode).padStart(2, "0");
+    const epRegex = new RegExp(
+      `(?:s0?${season}e0?${episode}\\b|${season}x0?${episode}\\b|\\b${sPad}${ePad}\\b|episode\\s*0?${episode}\\b)`,
+      "i"
+    );
+    const matched = entries.find((e) => epRegex.test(e.name));
+    if (matched) chosen = matched;
+  }
+
+  const lh = chosen.localHeaderOffset;
+  if (view.getUint32(lh, true) !== 0x04034b50) {
+    throw new Error("Corrupt ZIP local file header.");
+  }
+  const lhNameLen = view.getUint16(lh + 26, true);
+  const lhExtraLen = view.getUint16(lh + 28, true);
+  const dataStart = lh + 30 + lhNameLen + lhExtraLen;
+  const compressedData = bytes.subarray(dataStart, dataStart + chosen.compressedSize);
+
+  if (chosen.compressionMethod === 0) {
+    return new TextDecoder("utf-8").decode(compressedData);
+  }
+  if (chosen.compressionMethod === 8) {
+    const ds = new DecompressionStream("deflate-raw");
+    const stream = new Response(compressedData).body.pipeThrough(ds);
+    return await new Response(stream).text();
+  }
+
+  throw new Error(`Unsupported ZIP compression method: ${chosen.compressionMethod}`);
 }
 
 function shortHash(str) {

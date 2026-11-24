@@ -185,6 +185,8 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
       downloadUrl: sourceInfo.downloadUrl,
       fallbackGzUrl: sourceInfo.fallbackGzUrl,
       releaseName: sourceInfo.releaseName,
+      season: reqContext.season,
+      episode: reqContext.episode,
     });
 
     return {
