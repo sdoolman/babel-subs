@@ -26,7 +26,7 @@ import { adaptSrtToHebrew } from "./translator.js";
 
 const ADDON_MANIFEST = {
   id: "community.hebrew-ai-subs.v3",
-  version: "3.3.0",
+  version: "3.4.0",
   name: "idk subs (Gemma 4 + SubtitleEdit)",
   description:
     "AI-adapted Israeli Hebrew subtitles powered by Cloudflare Workers AI (Gemma 4 26B-A4B) & Nikse SubtitleEdit (libse).",
@@ -133,12 +133,16 @@ export default {
 
 /**
  * Handle Stremio `/subtitles/:type/:id/:extra.json`
- * - Discovers up to 3 genuinely distinct English subtitle release families (`findEnglishSubtitleOptions`).
- * - DOES NOT pre-translate in the background (`0` AI tokens consumed until the user actually selects a track!).
+ * - Picks the single best-matched English subtitle (`maxOptions = 1`) so Android TV / CCwGTV
+ *   users never have to guess between multiple ambiguous `Hebrew` entries.
+ * - If already cached in KV: returns 1 single track.
+ * - If uncached: returns the track + a distinct `?reload=1` URL for the SAME subtitle so
+ *   ExoPlayer (CCwGTV) bypasses its in-memory URL cache when the user selects track #2 30s later.
+ * - DOES NOT pre-translate in the background (`0` AI tokens consumed until selected).
  */
 async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
   const reqContext = parseStremioRequest(type, rawId, rawExtra);
-  const options = await findEnglishSubtitleOptions(reqContext, env, 3);
+  const options = await findEnglishSubtitleOptions(reqContext, env, 1);
 
   const logEntry = {
     ts: new Date().toISOString(),
@@ -179,28 +183,47 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
     );
   }
 
-  const subtitles = options.map((sourceInfo) => {
-    const token = encodeSubtitleToken({
-      fileId: sourceInfo.fileId,
-      downloadUrl: sourceInfo.downloadUrl,
-      fallbackGzUrl: sourceInfo.fallbackGzUrl,
-      releaseName: sourceInfo.releaseName,
-      season: reqContext.season,
-      episode: reqContext.episode,
-    });
-
-    return {
-      id: `heb-ai-${sourceInfo.fileId}`,
-      url: `${url.origin}/ai-sub/${token}.srt`,
-      lang: "heb",
-      title: `${sourceInfo.syncType} — ${sourceInfo.releaseName}`,
-    };
+  const best = options[0];
+  const token = encodeSubtitleToken({
+    fileId: best.fileId,
+    downloadUrl: best.downloadUrl,
+    fallbackGzUrl: best.fallbackGzUrl,
+    releaseName: best.releaseName,
+    season: reqContext.season,
+    episode: reqContext.episode,
   });
+
+  const isCached = Boolean(await getCachedHebrewSrt(url.origin, best.fileId, env));
+  const baseSrtUrl = `${url.origin}/ai-sub/${token}.srt`;
+
+  const subtitles = isCached
+    ? [
+        {
+          id: `heb-ai-${best.fileId}`,
+          url: baseSrtUrl,
+          lang: "heb",
+          title: `✓ ${best.syncType} — ${best.releaseName}`,
+        },
+      ]
+    : [
+        {
+          id: `heb-ai-${best.fileId}`,
+          url: baseSrtUrl,
+          lang: "heb",
+          title: `${best.syncType} — ${best.releaseName}`,
+        },
+        {
+          id: `heb-ai-${best.fileId}-reload`,
+          url: `${baseSrtUrl}?reload=1`,
+          lang: "heb",
+          title: `↻ Reload (after 30s) — ${best.releaseName}`,
+        },
+      ];
 
   return jsonResponse(
     { subtitles },
     200,
-    { "Cache-Control": "public, max-age=600" }
+    { "Cache-Control": "public, max-age=60" }
   );
 }
 
@@ -208,7 +231,7 @@ const TRANSLATING_STATUS_SRT =
   "1\r\n" +
   "00:00:00,000 --> 04:00:00,000\r\n" +
   "\u200F⏳ מתרגם כתוביות לעברית (idk-subs)...\u200F\r\n" +
-  "\u200Fהמתן 30 שניות, ואז כבה והדלק מחדש את הכתובית.\u200F\r\n";
+  "\u200Fהמתן 30 שניות, ואז בחר בכתובית השנייה (Reload).\u200F\r\n";
 
 /**
  * Handle `/ai-sub/:token.srt`
