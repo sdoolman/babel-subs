@@ -44,7 +44,6 @@ DEFAULT_VARS = {
     "OS_STREMIO_BASE": "https://opensubtitles-v3.strem.io",
     "OS_UTF8_DL_BASE": "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file",
     "OS_USER_AGENT": "trailerrs",
-    "EXTERNAL_SUB_PROVIDER_URL": "",
     "BACKUP_PROVIDERS": "watchsomuch",
 }
 

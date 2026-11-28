@@ -11,7 +11,7 @@ If you watch Stremio in Israel, you probably already have **Wizdom** and **Ktuvi
 When **`idk subs` (`best-free-hebrew-ai-subs-v2`)** showed up on `stremio-addons.net`, the concept was awesome: automatic AI-translated Hebrew subtitles right inside Stremio.
 
 The problem? **It broke under its own weight:**
-1. **The Render Free-Tier Coma:** Hosted on a single free Render container that spins down after 15 minutes of inactivity, causing 40-second cold starts that time out Stremio's subtitle loader.
+1. **TheRender Free-Tier Coma:** Hosted on a single free Render container that spins down after 15 minutes of inactivity, causing 40-second cold starts that time out Stremio's subtitle loader.
 2. **The Shared API Key Bottleneck:** One person's AI quota shared with thousands of Stremio users inevitably hits rate limits.
 3. **The 30-Minute Cache Trap:** Whenever it failed or was busy, it returned a 1-line `.srt` (`מתרגם כתוביות... נסה שוב בעוד כמה שניות`) with `Cache-Control: public, max-age=1800`—locking Stremio into caching that placeholder for half an hour.
 

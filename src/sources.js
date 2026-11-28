@@ -14,7 +14,7 @@
  *      are non-standard (and can pick or manually offset the closest master in Stremio).
  */
 
-import { fetchBackupCandidates, extractSrtFromZip } from "./providers.js";
+import { fetchExternalCandidates, fetchBackupCandidates, extractSrtFromZip } from "./providers.js";
 
 const DEFAULT_USER_AGENT = "trailerrs";
 const DEFAULT_OS_REST_BASE = "https://rest.opensubtitles.org";
@@ -442,10 +442,22 @@ export async function findEnglishSubtitleOptions(reqContext, env = {}, maxOption
     );
   }
 
+  // 3b. Query configured EXTERNAL_SUB_PROVIDER_URL (e.g., Plexio) in parallel with OpenSubtitles
+  // so local Plex sidecar/embedded tracks with `m: "h"` win immediately with Exact Sync priority!
+  if (env?.EXTERNAL_SUB_PROVIDER_URL) {
+    searchTasks.push(
+      fetchExternalCandidates(reqContext, env, debugSources).then((cands) => {
+        if (cands.length > 0) {
+          candidates.push(...cands);
+        }
+      })
+    );
+  }
+
   await Promise.allSettled(searchTasks);
 
-  // 4. Fallback-only backup providers (External Stremio addon via EXTERNAL_SUB_PROVIDER_URL + WatchSoMuch)
-  // Only triggered when primary OpenSubtitles returned 0 results -> 0ms overhead on normal titles!
+  // 4. Fallback-only backup providers (SubDL + WatchSoMuch)
+  // Only triggered when primary OpenSubtitles + External returned 0 results!
   if (candidates.length === 0) {
     const backupCands = await fetchBackupCandidates(reqContext, env, debugSources);
     if (backupCands.length > 0) {

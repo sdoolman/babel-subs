@@ -25,8 +25,8 @@ OS_REST_BASE = "https://rest.opensubtitles.org"
 OS_STREMIO_BASE = "https://opensubtitles-v3.strem.io"
 OS_UTF8_DL_BASE = "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file"
 OS_USER_AGENT = "trailerrs"
-# Optional comma-separated external Stremio subtitle addon URLs (e.g., your configured SubDL
-# manifest URL from https://stremio.subdl.com/configure, SubSense, or a self-hosted bridge).
-EXTERNAL_SUB_PROVIDER_URL = ""
-# Built-in zero-key fallback providers used only when OpenSubtitles returns 0 results.
+# Optional comma-separated external Stremio subtitle addon URLs (e.g., your Plexio addon URL,
+# SubDL configured manifest, or SubSense). Set via Cloudflare Secret `EXTERNAL_SUB_PROVIDER_URL`
+# so personal URLs/tokens are never committed to GitHub.
+# Built-in zero-key fallback providers used only when OpenSubtitles + External return 0 results.
 BACKUP_PROVIDERS = "watchsomuch"

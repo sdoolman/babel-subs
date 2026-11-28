@@ -16,8 +16,33 @@
  */
 
 /**
- * Query all configured backup providers in parallel.
- * Returns normalized candidate objects compatible with `src/sources.js`.
+ * Query configured external Stremio subtitle provider(s) (`EXTERNAL_SUB_PROVIDER_URL`) in parallel
+ * with OpenSubtitles so local/Plexio sidecar & embedded tracks can win with Exact Sync priority!
+ */
+export async function fetchExternalCandidates(reqContext, env = {}, debugSources = {}) {
+  const externalRaw = (env?.EXTERNAL_SUB_PROVIDER_URL || "").trim();
+  if (!externalRaw) return [];
+
+  const urls = externalRaw
+    .split(",")
+    .map((u) => u.trim())
+    .filter(Boolean);
+  if (urls.length === 0) return [];
+
+  const results = [];
+  await Promise.allSettled(
+    urls.map((rawUrl) =>
+      fetchExternalStremioProvider(rawUrl, reqContext).then((cands) => {
+        results.push(...cands);
+        debugSources.externalCount = (debugSources.externalCount || 0) + cands.length;
+      })
+    )
+  );
+  return results;
+}
+
+/**
+ * Query fallback-only backup providers (SubDL + WatchSoMuch) when primary providers return 0 results.
  */
 export async function fetchBackupCandidates(reqContext, env = {}, debugSources = {}) {
   const tasks = [];
@@ -33,24 +58,7 @@ export async function fetchBackupCandidates(reqContext, env = {}, debugSources =
     );
   }
 
-  // 2. Generic external Stremio-protocol subtitle addon(s) via `EXTERNAL_SUB_PROVIDER_URL`
-  const externalRaw = (env?.EXTERNAL_SUB_PROVIDER_URL || "").trim();
-  if (externalRaw) {
-    const urls = externalRaw
-      .split(",")
-      .map((u) => u.trim())
-      .filter(Boolean);
-    for (const rawUrl of urls) {
-      tasks.push(
-        fetchExternalStremioProvider(rawUrl, reqContext).then((cands) => {
-          results.push(...cands);
-          debugSources.externalCount = (debugSources.externalCount || 0) + cands.length;
-        })
-      );
-    }
-  }
-
-  // 3. Built-in zero-key backup providers (toggled via `BACKUP_PROVIDERS`, default "watchsomuch")
+  // 2. Built-in zero-key backup providers (toggled via `BACKUP_PROVIDERS`, default "watchsomuch")
   const enabledBackups = (env?.BACKUP_PROVIDERS ?? "watchsomuch")
     .split(",")
     .map((s) => s.trim().toLowerCase())
