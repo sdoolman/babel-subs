@@ -109,6 +109,7 @@ export async function fetchExternalStremioProvider(rawBaseUrl, reqContext) {
     const data = await resp.json();
     if (!data || !Array.isArray(data.subtitles)) return [];
 
+    const parsedBase = new URL(baseUrl);
     const candidates = [];
     for (const s of data.subtitles) {
       const lang = String(s.lang || "").toLowerCase();
@@ -116,7 +117,13 @@ export async function fetchExternalStremioProvider(rawBaseUrl, reqContext) {
         continue;
       }
 
-      const safeId = `ext-${shortHash(s.url)}`;
+      // Upgrade http:// -> https:// if the external provider returned an http URL for its own https host (reverse proxy)
+      let subUrl = String(s.url);
+      if (parsedBase.protocol === "https:" && subUrl.startsWith(`http://${parsedBase.host}/`)) {
+        subUrl = "https://" + subUrl.slice("http://".length);
+      }
+
+      const safeId = `ext-${shortHash(subUrl)}`;
       const releaseName =
         s.movieReleaseName ||
         s.subtitleFileName ||
@@ -134,7 +141,7 @@ export async function fetchExternalStremioProvider(rawBaseUrl, reqContext) {
         SubLanguageID: "eng",
         SubHearingImpaired: /[-.\s](?:HI|SDH)\b/i.test(releaseName) ? "1" : "0",
         MatchedBy: s.m === "h" ? "moviehash" : "external",
-        DirectUtf8Url: s.url,
+        DirectUtf8Url: subUrl,
         ProviderLabel: "External",
       });
     }
