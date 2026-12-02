@@ -1,17 +1,15 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-  parseSrt,
   cleanCueForTranslation,
   autoBreakHebrewLine,
-  fixHebrewRtlPunctuation,
   postProcessHebrewCue,
-} from "../src/subedit.js";
+} from "../src/subedit.ts";
 import {
   parseReleaseMetadata,
   scoreSubtitleSync,
-} from "../src/sources.js";
-import { partitionIntoSceneBatches } from "../src/translator.js";
+} from "../src/sources.ts";
+import { partitionIntoSceneBatches } from "../src/translator.ts";
 
 describe("SubtitleEdit (libse) Pre-Processing Port", () => {
   it("strips [HI] and (SDH) tags, nested tags, watermarks, and music cues completely", () => {
@@ -107,7 +105,6 @@ describe("Release Sync & Content-Adaptive Scene Batching", () => {
     };
     assert.equal(scoreSubtitleSync(wrongBlurayCand, videoContext), 0);
 
-    // Matches when the torrent has a tracker suffix like [EZTVx.to] and the release is listed in SubAuthorComment
     const dexterContext = {
       videoHash: null,
       filename: "Dexter.Resurrection.S02E01.1080p.HEVC.x265-MeGusta[EZTVx.to].mkv",
@@ -121,7 +118,6 @@ describe("Release Sync & Content-Adaptive Scene Batching", () => {
     };
     assert.equal(scoreSubtitleSync(commentCand, dexterContext) >= 500, true);
 
-    // Dot/space-separated YIFY & YTS.MX alias matching
     const yifyCand = {
       IDSubtitleFile: "1954550756",
       MovieReleaseName: "Hocus.Pocus.1993.720p.BrRip.x264.YIFY",
@@ -142,12 +138,11 @@ describe("Release Sync & Content-Adaptive Scene Batching", () => {
       }) >= 350
     );
 
-    // Preserves QxR / Tigole bracketed metadata
     const tigoleMeta = parseReleaseMetadata(
       "Hocus Pocus (1993) [1080p x265 10bit BluRay Tigole].mkv"
     );
-    assert.equal(tigoleMeta.releaseGroup, "tigole");
-    assert.equal(tigoleMeta.formatClass, "bluray");
+    assert.equal(tigoleMeta?.releaseGroup, "tigole");
+    assert.equal(tigoleMeta?.formatClass, "bluray");
   });
 
   it("caps total batches at <= 24 even for 2000-cue 3-hour movies and splits at natural scene gaps", () => {

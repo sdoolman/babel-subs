@@ -26,7 +26,7 @@ Throwing raw English `.srt` files at a translation API produces awkward Hebrew s
 `idk-subs v3` runs a **3-stage hybrid pipeline** inspired by Israeli fansub standards:
 
 ### 1. Deterministic Pre-Processing (Ported from Nikse's SubtitleEdit `libse`)
-Before the AI sees a single word, [`src/subedit.js`](src/subedit.js) cleans the English track:
+Before the AI sees a single word, [`src/subedit.ts`](src/subedit.ts) cleans the English track:
 - **Strips HI / SDH Clutter & Watermarks:** Removes `[sighs]`, `(music playing)`, nested `(WOMAN (V.O.)):`, `♪` lyrics, ASSA `{\an8}` tags, and uploader credits (`Synced by...`, `OpenSubtitles.org`, `YTS.MX`).
 - **Smart Speaker Colon Removal:** Strips `JOHN:` and mid-line `Wait here. SARAH: No way!` while automatically inserting dialogue dashes (`- `) when two speakers share a cue.
 - **Unwraps Artificial English Line Breaks:** Merges 2-line single-speaker English wraps back into a single sentence so the AI translates the complete thought instead of two awkward half-clauses.
@@ -45,7 +45,7 @@ Before the AI sees a single word, [`src/subedit.js`](src/subedit.js) cleans the 
 
 ## Multi-Source Discovery & Portable Providers
 
-[`src/sources.js`](src/sources.js) and [`src/providers.js`](src/providers.js) automatically select the **single best-matched** English subtitle (`Exact Hash` > `Exact Release` / `SubAuthorComment` / `YIFY`↔`YTS` > `Matching Format` > highest quality):
+[`src/sources.ts`](src/sources.ts) and [`src/providers.ts`](src/providers.ts) automatically select the **single best-matched** English subtitle (`Exact Hash` > `Exact Release` / `SubAuthorComment` / `YIFY`↔`YTS` > `Matching Format` > highest quality):
 1. **Primary:** OpenSubtitles (`rest.opensubtitles.org` + `opensubtitles-v3.strem.io`).
 2. **Optional External Stremio Addon (`EXTERNAL_SUB_PROVIDER_URL` secret):** Runs **in parallel** with OpenSubtitles—plug in any Stremio-compatible subtitle addon (such as a [Plexio](https://github.com/sdoolman/plexio) instance exposing embedded/sidecar Plex `.srt` tracks) so exact local matches (`m: "h"`) win immediately.
 3. **Fallback-Only Backup Providers (0ms overhead when primary matches):**
@@ -89,14 +89,12 @@ This project has **zero runtime `npm` dependencies**—it runs entirely on nativ
    https://idk-subs.<your-subdomain>.workers.dev/manifest.json
    ```
 
-### Option 2: Direct Local Deploy (Node.js or Python)
+### Option 2: Direct Local Deploy (Node.js / Wrangler)
 ```bash
-# Using Wrangler (Node.js):
 npm install
+npm run typecheck
+npm test
 npx wrangler deploy
-
-# Or using the zero-dependency Python 3 script (reads ~/.cloudflare/config or env vars):
-python scripts/deploy_cloudflare.py
 ```
 
 ### Configuration & Optional Secrets
@@ -116,13 +114,15 @@ Optional **Cloudflare Worker Secrets** (set in Cloudflare Dashboard -> Worker ->
 
 Contributions, Hebrew linguistic tweaks, and PRs are very welcome!
 
-- **Hebrew Line-Break & Adaptation Rules ([`src/subedit.js`](src/subedit.js)):** Expanding `HEBREW_NO_BREAK_AFTER`, `HEBREW_BREAK_BEFORE_WORDS`, or `HI_DESCRIPTION_WORDS`.
-- **Portable Subtitle Providers ([`src/providers.js`](src/providers.js)):** Adding isolated, timeout-safe English subtitle adapters.
-- **Prompt Tuning ([`src/translator.js`](src/translator.js)):** Improving Israeli slang, gender inference, or batch throughput.
+- **Hebrew Line-Break & Adaptation Rules ([`src/subedit.ts`](src/subedit.ts)):** Expanding `HEBREW_NO_BREAK_AFTER`, `HEBREW_BREAK_BEFORE_WORDS`, or `HI_DESCRIPTION_WORDS`.
+- **Portable Subtitle Providers ([`src/providers.ts`](src/providers.ts)):** Adding isolated, timeout-safe English subtitle adapters.
+- **Prompt Tuning ([`src/translator.ts`](src/translator.ts)):** Improving Israeli slang, gender inference, or batch throughput.
 
-Before opening a PR, run the zero-dependency unit test suite (requires Node 18+):
+Before opening a PR, run the TypeScript check and unit test suite (requires Node 22+):
 ```bash
-node --test test/subedit.test.js
+npm install
+npm run typecheck
+npm test
 ```
 
 ---
@@ -130,7 +130,7 @@ node --test test/subedit.test.js
 ## Kudos & Credits 👏
 
 - **Huge kudos to [`idk617866`](https://stremio-addons.net/users/idk617866)**, the creator of the original **idk subs (`best-free-hebrew-ai-subs-v2`)** addon, whose idea inspired this project.
-- **[Nikolaj Lynge Olsson (`niksedk`)](https://github.com/SubtitleEdit/subtitleedit)** and the **SubtitleEdit** contributors for the battle-tested `libse` HI-stripping, `AutoBreakLine`, and `FixRtlViaUnicodeChars` algorithms ported into [`src/subedit.js`](src/subedit.js).
+- **[Nikolaj Lynge Olsson (`niksedk`)](https://github.com/SubtitleEdit/subtitleedit)** and the **SubtitleEdit** contributors for the battle-tested `libse` HI-stripping, `AutoBreakLine`, and `FixRtlViaUnicodeChars` algorithms ported into [`src/subedit.ts`](src/subedit.ts).
 - **OpenSubtitles**, **SubDL**, and the **Stremio** team for the open subtitle ecosystem and addon protocol.
 
 ---

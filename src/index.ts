@@ -1,29 +1,20 @@
 /**
- * idk-subs v3.2 — Zero-Maintenance Cloudflare Worker Stremio Addon
- *
- * Key architectural guarantees:
- * 1. 100% Uptime & 0ms Cold Starts on Cloudflare Workers global edge.
- * 2. Zero-Token Subtitle Discovery (`/subtitles/:type/:id/:extra.json`):
- *    - Listing options in Stremio's menu NEVER triggers background AI translation (`0` tokens spent
- *      when browsing or when Wizdom/Ktuvit is used).
- *    - Returns up to 3 genuinely distinct English release families (`★ Synced` exact match first if found,
- *      plus distinct timing masters like `BluRay` vs `WEB-DL` vs `DVDRip`) so the user can always pick
- *      the right release or manually sync.
- * 3. On-Demand Content-Adaptive Translation (`/ai-sub/:token.srt`):
- *    - Translates ONLY when the user selects the track in Stremio.
- *    - Strips `[HI]`/`(SDH)`/watermarks, deduplicates repeated lines, and adapts batch sizes (`75–110` cues)
- *      to natural scene breaks so an entire episode/movie finishes in a single fast wave (`~6–11s`)
- *      using 85% fewer prompt tokens.
- * 4. Multi-Tier Caching (In-Memory Map -> Cloudflare KV `SUBS_KV` -> Cloudflare Global Edge Cache API).
+ * idk-subs v3.4 — Zero-Maintenance Cloudflare Worker Stremio Addon (`src/index.ts`)
  */
 
 import {
   parseStremioRequest,
   findEnglishSubtitleOptions,
   downloadEnglishSrt,
-} from "./sources.js";
-import { adaptSrtToHebrew } from "./translator.js";
-import { fixHebrewRtlPunctuation } from "./subedit.js";
+} from "./sources.ts";
+import { adaptSrtToHebrew } from "./translator.ts";
+import { fixHebrewRtlPunctuation } from "./subedit.ts";
+import type {
+  AdaptResult,
+  Env,
+  StremioRequestContext,
+  SubtitleTokenPayload,
+} from "./types.ts";
 
 const ADDON_MANIFEST = {
   id: "community.hebrew-ai-subs.v3",
@@ -41,21 +32,31 @@ const ADDON_MANIFEST = {
   },
 };
 
-const CORS_HEADERS = {
+const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
   "Access-Control-Allow-Headers": "*",
 };
 
-/**
- * In-memory isolate state for coalescing concurrent `.srt` requests.
- */
-const inFlightTranslations = new Map();
-const memorySrtCache = new Map();
-const recentRequests = [];
+interface RecentRequestLog {
+  ts: string;
+  path: string;
+  reqContext: StremioRequestContext;
+  optionsCount: number;
+  matched: Array<{
+    fileId: string;
+    syncType: string;
+    releaseName: string;
+    isExactMatch: boolean;
+  }>;
+}
+
+const inFlightTranslations = new Map<string, Promise<AdaptResult>>();
+const memorySrtCache = new Map<string, string>();
+const recentRequests: RecentRequestLog[] = [];
 
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
@@ -64,7 +65,6 @@ export default {
     const path = url.pathname;
 
     try {
-      // 1. Root & Health Endpoints
       if (path === "/" || path === "") {
         return jsonResponse({
           addon: ADDON_MANIFEST.name,
@@ -76,15 +76,17 @@ export default {
       }
 
       if (path === "/health") {
-        let kvRecent = [];
-        let kvKeys = [];
+        let kvRecent: RecentRequestLog[] = [];
+        let kvKeys: string[] = [];
         if (env?.SUBS_KV) {
           try {
             const rawLog = await env.SUBS_KV.get("debug:recent_requests");
-            if (rawLog) kvRecent = JSON.parse(rawLog);
+            if (rawLog) kvRecent = JSON.parse(rawLog) as RecentRequestLog[];
             const listRes = await env.SUBS_KV.list({ prefix: "srt:v3:" });
             kvKeys = (listRes?.keys || []).map((k) => k.name);
-          } catch (_) {}
+          } catch {
+            // ignore KV debug read errors
+          }
         }
         return jsonResponse({
           ok: true,
@@ -97,15 +99,12 @@ export default {
         });
       }
 
-      // 2. Manifest Endpoints (supports both `/manifest.json` and `/ai/manifest.json`)
       if (path === "/manifest.json" || path === "/ai/manifest.json") {
         return jsonResponse(ADDON_MANIFEST, 200, {
           "Cache-Control": "public, max-age=86400",
         });
       }
 
-      // 3. Stremio Subtitles Resource Endpoint:
-      // Matches `/subtitles/:type/:id.json`, `/subtitles/:type/:id/:extra.json`, and `/ai/subtitles/...`
       const subMatch = path.match(
         /^(?:\/ai)?\/subtitles\/([^/]+)\/([^/]+?)(?:\/([^/]+?))?\.json$/i
       );
@@ -114,7 +113,6 @@ export default {
         return await handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx);
       }
 
-      // 4. Adapted Hebrew SRT Delivery Endpoint (`/ai-sub/:token.srt`)
       const srtMatch = path.match(/^\/ai-sub\/([^/]+?)\.srt$/i);
       if (srtMatch) {
         const token = srtMatch[1];
@@ -123,29 +121,24 @@ export default {
 
       return jsonResponse({ error: "Not found" }, 404);
     } catch (err) {
-      return jsonResponse(
-        { error: err?.message || "Internal Server Error" },
-        500,
-        { "Cache-Control": "no-store" }
-      );
+      const msg = err instanceof Error ? err.message : "Internal Server Error";
+      return jsonResponse({ error: msg }, 500, { "Cache-Control": "no-store" });
     }
   },
 };
 
-/**
- * Handle Stremio `/subtitles/:type/:id/:extra.json`
- * - Picks the single best-matched English subtitle (`maxOptions = 1`) so Android TV / CCwGTV
- *   users never have to guess between multiple ambiguous `Hebrew` entries.
- * - If already cached in KV: returns 1 single track.
- * - If uncached: returns the track + a distinct `?reload=1` URL for the SAME subtitle so
- *   ExoPlayer (CCwGTV) bypasses its in-memory URL cache when the user selects track #2 30s later.
- * - DOES NOT pre-translate in the background (`0` AI tokens consumed until selected).
- */
-async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
+async function handleSubtitlesQuery(
+  url: URL,
+  type: string,
+  rawId: string,
+  rawExtra: string,
+  env: Env,
+  ctx: ExecutionContext
+): Promise<Response> {
   const reqContext = parseStremioRequest(type, rawId, rawExtra);
   const options = await findEnglishSubtitleOptions(reqContext, env, 1);
 
-  const logEntry = {
+  const logEntry: RecentRequestLog = {
     ts: new Date().toISOString(),
     path: url.pathname,
     reqContext,
@@ -164,24 +157,24 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
     ctx.waitUntil(
       (async () => {
         try {
-          const existingRaw = await env.SUBS_KV.get("debug:recent_requests");
-          const list = existingRaw ? JSON.parse(existingRaw) : [];
+          const existingRaw = await env.SUBS_KV!.get("debug:recent_requests");
+          const list: RecentRequestLog[] = existingRaw
+            ? (JSON.parse(existingRaw) as RecentRequestLog[])
+            : [];
           list.push(logEntry);
           while (list.length > 25) list.shift();
-          await env.SUBS_KV.put("debug:recent_requests", JSON.stringify(list), {
+          await env.SUBS_KV!.put("debug:recent_requests", JSON.stringify(list), {
             expirationTtl: 86400,
           });
-        } catch (_) {}
+        } catch {
+          // ignore logging failures
+        }
       })()
     );
   }
 
   if (options.length === 0) {
-    return jsonResponse(
-      { subtitles: [] },
-      200,
-      { "Cache-Control": "public, max-age=120" }
-    );
+    return jsonResponse({ subtitles: [] }, 200, { "Cache-Control": "public, max-age=120" });
   }
 
   const best = options[0];
@@ -215,19 +208,13 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
             : `${baseSrtUrl}?reload=${idx}&s=${idx + 1}&t=${totalSteps}`,
         lang: "heb",
         title:
-          idx === 0
-            ? `Translate (1/${totalSteps})`
-            : `Reload (${idx + 1}/${totalSteps})`,
+          idx === 0 ? `Translate (1/${totalSteps})` : `Reload (${idx + 1}/${totalSteps})`,
       }));
 
-  return jsonResponse(
-    { subtitles },
-    200,
-    { "Cache-Control": "public, max-age=60" }
-  );
+  return jsonResponse({ subtitles }, 200, { "Cache-Control": "public, max-age=60" });
 }
 
-function buildStatusSrt(progressPercent = 0, stepNum = 1, totalSteps = 0) {
+function buildStatusSrt(progressPercent = 0, stepNum = 1, totalSteps = 0): string {
   const stepBadge = totalSteps > 1 ? ` • ${stepNum}/${totalSteps}` : "";
   const rawText =
     progressPercent > 0 && progressPercent < 100
@@ -237,14 +224,12 @@ function buildStatusSrt(progressPercent = 0, stepNum = 1, totalSteps = 0) {
   return `1\r\n00:00:00,000 --> 04:00:00,000\r\n${rtlText}\r\n`;
 }
 
-/**
- * Handle `/ai-sub/:token.srt`
- * Triggered ONLY when the user selects one of our subtitle tracks in Stremio!
- * - Cache hit (Memory / KV / Edge): returns complete `.srt` immediately (< 0.2s, zero player stall).
- * - Cache miss: immediately kicks off (or resumes from KV checkpoint) background translation via
- *   `ctx.waitUntil(...)` and returns a non-cacheable (`no-store`) Hebrew status `.srt` in ~0.2s.
- */
-async function handleSrtDownload(url, token, env, ctx) {
+async function handleSrtDownload(
+  url: URL,
+  token: string,
+  env: Env,
+  ctx: ExecutionContext
+): Promise<Response> {
   const sourceInfo = decodeSubtitleToken(token);
   if (!sourceInfo || !sourceInfo.fileId) {
     return new Response("Invalid subtitle token", {
@@ -254,7 +239,6 @@ async function handleSrtDownload(url, token, env, ctx) {
   }
 
   try {
-    // 1. Fast cache check (Memory -> KV -> Edge Cache)
     const cachedSrt = await getCachedHebrewSrt(url.origin, sourceInfo.fileId, env);
     if (cachedSrt) {
       return new Response(cachedSrt, {
@@ -267,18 +251,22 @@ async function handleSrtDownload(url, token, env, ctx) {
       });
     }
 
-    // 2. Check if there is a partial checkpoint in KV (for huge 2,000+ cue movies)
     let partialProgress = 0;
-    let existingTranslations = null;
+    let existingTranslations: Record<string, string> | null = null;
     if (env?.SUBS_KV) {
       try {
         const rawPartial = await env.SUBS_KV.get(`partial:v3:${sourceInfo.fileId}`);
         if (rawPartial) {
-          const parsed = JSON.parse(rawPartial);
+          const parsed = JSON.parse(rawPartial) as {
+            progressPercent?: number;
+            translations?: Record<string, string>;
+          };
           partialProgress = parsed.progressPercent || 0;
           existingTranslations = parsed.translations || null;
         }
-      } catch (_) {}
+      } catch {
+        // ignore corrupt partial
+      }
     }
 
     const reloadStep = parseInt(url.searchParams.get("reload") || "0", 10);
@@ -286,7 +274,6 @@ async function handleSrtDownload(url, token, env, ctx) {
     const totalSteps = parseInt(url.searchParams.get("t") || "0", 10);
     const isFinalStep = totalSteps > 0 ? stepNum >= totalSteps : reloadStep >= 3;
 
-    // 3. Start or resume background translation immediately (coalesced by fileId)
     const jobPromise = startBackgroundTranslation(
       url.origin,
       sourceInfo,
@@ -295,12 +282,10 @@ async function handleSrtDownload(url, token, env, ctx) {
       existingTranslations
     );
 
-    // 4. Keep earlier steps instant (< 0.4s, zero video freeze) while showing live % & step count.
-    // Only wait up to 14s on the final safety track so even a 3-hour movie lands on real Hebrew subs!
     if (isFinalStep && existingTranslations) {
       const finished = await Promise.race([
         jobPromise.then((res) => res),
-        new Promise((resolve) => setTimeout(() => resolve(null), 14000)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 14000)),
       ]);
       if (finished && finished.srt) {
         return new Response(finished.srt, {
@@ -327,10 +312,11 @@ async function handleSrtDownload(url, token, env, ctx) {
       },
     });
   } catch (err) {
+    const details = err instanceof Error ? err.message : "Unknown error";
     return new Response(
       JSON.stringify({
         error: "AI subtitle adaptation failed",
-        details: err?.message || "Unknown error",
+        details,
       }),
       {
         status: 503,
@@ -344,18 +330,17 @@ async function handleSrtDownload(url, token, env, ctx) {
   }
 }
 
-/**
- * Fast 3-tier cache lookup (Isolate Memory -> Cloudflare KV -> Edge Cache).
- */
-async function getCachedHebrewSrt(origin, fileId, env) {
+async function getCachedHebrewSrt(
+  origin: string,
+  fileId: string,
+  env: Env
+): Promise<string | null> {
   const cacheKeyId = `srt:v3:${fileId}`;
 
-  // Tier 1: Isolate in-memory cache
   if (memorySrtCache.has(cacheKeyId)) {
-    return memorySrtCache.get(cacheKeyId);
+    return memorySrtCache.get(cacheKeyId) || null;
   }
 
-  // Tier 2: Cloudflare KV (if configured)
   if (env?.SUBS_KV) {
     try {
       const kvHit = await env.SUBS_KV.get(cacheKeyId);
@@ -363,10 +348,11 @@ async function getCachedHebrewSrt(origin, fileId, env) {
         memorySrtCache.set(cacheKeyId, kvHit);
         return kvHit;
       }
-    } catch (_) {}
+    } catch {
+      // ignore KV error
+    }
   }
 
-  // Tier 3: Cloudflare Global Edge Cache API (`caches.default`)
   const edgeCacheUrl = `${origin}/__cache/${encodeURIComponent(cacheKeyId)}.srt`;
   const edgeCache = typeof caches !== "undefined" ? caches.default : null;
   if (edgeCache) {
@@ -379,27 +365,31 @@ async function getCachedHebrewSrt(origin, fileId, env) {
           return text;
         }
       }
-    } catch (_) {}
+    } catch {
+      // ignore edge cache error
+    }
   }
 
   return null;
 }
 
-/**
- * Starts (or resumes from a KV checkpoint) a coalesced background translation via `ctx.waitUntil(...)`
- * with a hard 23s `Promise.race` budget so it ALWAYS finishes saving to KV before Cloudflare's 30s limit.
- */
-function startBackgroundTranslation(origin, sourceInfo, env, ctx, existingTranslations = null) {
+function startBackgroundTranslation(
+  origin: string,
+  sourceInfo: SubtitleTokenPayload,
+  env: Env,
+  ctx: ExecutionContext,
+  existingTranslations: Record<string, string> | null = null
+): Promise<AdaptResult> {
   const cacheKeyId = `srt:v3:${sourceInfo.fileId}`;
   const partialKeyId = `partial:v3:${sourceInfo.fileId}`;
   if (inFlightTranslations.has(cacheKeyId)) {
-    return inFlightTranslations.get(cacheKeyId);
+    return inFlightTranslations.get(cacheKeyId)!;
   }
 
   const edgeCacheUrl = `${origin}/__cache/${encodeURIComponent(cacheKeyId)}.srt`;
   const edgeCache = typeof caches !== "undefined" ? caches.default : null;
 
-  const jobPromise = (async () => {
+  const jobPromise = (async (): Promise<AdaptResult> => {
     try {
       const rawEnglishSrt = await downloadEnglishSrt(sourceInfo, env);
       const result = await adaptSrtToHebrew(rawEnglishSrt, env, {
@@ -410,14 +400,14 @@ function startBackgroundTranslation(origin, sourceInfo, env, ctx, existingTransl
       if (result.isComplete && result.srt) {
         if (memorySrtCache.size > 50) {
           const oldestKey = memorySrtCache.keys().next().value;
-          memorySrtCache.delete(oldestKey);
+          if (oldestKey) memorySrtCache.delete(oldestKey);
         }
         memorySrtCache.set(cacheKeyId, result.srt);
 
         await Promise.allSettled([
           env?.SUBS_KV
             ? env.SUBS_KV.put(cacheKeyId, result.srt, {
-                expirationTtl: 60 * 60 * 24 * 90, // 90 days
+                expirationTtl: 60 * 60 * 24 * 90,
               })
             : Promise.resolve(),
           env?.SUBS_KV ? env.SUBS_KV.delete(partialKeyId) : Promise.resolve(),
@@ -434,7 +424,6 @@ function startBackgroundTranslation(origin, sourceInfo, env, ctx, existingTransl
             : Promise.resolve(),
         ]);
       } else if (env?.SUBS_KV && result.uniqueTranslatedCount > 0) {
-        // Massive 2,000+ cue movie: save checkpoint so the next pass resumes without redoing completed cues!
         await env.SUBS_KV.put(
           partialKeyId,
           JSON.stringify({
@@ -458,10 +447,7 @@ function startBackgroundTranslation(origin, sourceInfo, env, ctx, existingTransl
   return jobPromise;
 }
 
-/**
- * URL-safe Base64 token encoding/decoding for stateless edge routing.
- */
-export function encodeSubtitleToken(payload) {
+export function encodeSubtitleToken(payload: SubtitleTokenPayload): string {
   const json = JSON.stringify(payload);
   const bytes = new TextEncoder().encode(json);
   let binary = "";
@@ -471,7 +457,7 @@ export function encodeSubtitleToken(payload) {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-export function decodeSubtitleToken(token) {
+export function decodeSubtitleToken(token: string): SubtitleTokenPayload | null {
   try {
     const base64 = token.replace(/-/g, "+").replace(/_/g, "/");
     const padded = base64 + "===".slice((base64.length + 3) % 4);
@@ -480,13 +466,17 @@ export function decodeSubtitleToken(token) {
     for (let i = 0; i < binary.length; i++) {
       bytes[i] = binary.charCodeAt(i);
     }
-    return JSON.parse(new TextDecoder().decode(bytes));
-  } catch (_) {
+    return JSON.parse(new TextDecoder().decode(bytes)) as SubtitleTokenPayload;
+  } catch {
     return null;
   }
 }
 
-function jsonResponse(obj, status = 200, extraHeaders = {}) {
+function jsonResponse(
+  obj: unknown,
+  status = 200,
+  extraHeaders: Record<string, string> = {}
+): Response {
   return new Response(JSON.stringify(obj), {
     status,
     headers: {

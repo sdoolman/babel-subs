@@ -1,20 +1,21 @@
 /**
- * Source English Subtitle Discovery & Distinct Release Family Selection
- *
- * Architectural Policy:
- * 1. Listing subtitle options in `/subtitles/:type/:id/:extra.json` costs 0 AI tokens because
- *    we NEVER pre-warm or translate in the background when a user merely opens a video stream!
- *    AI translation ONLY runs when the user explicitly selects one of our tracks (`/ai-sub/:token.srt`).
- * 2. Exact Sync Priority + Distinct Release Families (Up to 3 Options):
- *    - If an English subtitle matches the playing stream's exact `videoHash` or exact release/group
- *      (`YIFY` == `YTS`, `-MeGusta` in `SubAuthorComment`, `-FLUX`, etc.), it is placed #1 (`★ Exact Sync`).
- *    - Up to 2 additional *genuinely distinct* timing/release families (e.g., a `BluRay` master vs.
- *      a `WEB-DL` master vs. a different OpenSubtitles timing group `SubTSGroup`) are also returned
- *      with clear release labels so the user is never left without an option when torrent filenames
- *      are non-standard (and can pick or manually offset the closest master in Stremio).
+ * Source English Subtitle Discovery & Best-Match Selection (`src/sources.ts`)
  */
 
-import { fetchExternalCandidates, fetchBackupCandidates, extractSrtFromZip } from "./providers.js";
+import {
+  fetchExternalCandidates,
+  fetchBackupCandidates,
+  extractSrtFromZip,
+} from "./providers.ts";
+import type {
+  DebugSources,
+  Env,
+  ReleaseMetadata,
+  StremioRequestContext,
+  SubtitleCandidate,
+  SubtitleOption,
+  SubtitleTokenPayload,
+} from "./types.ts";
 
 const DEFAULT_USER_AGENT = "trailerrs";
 const DEFAULT_OS_REST_BASE = "https://rest.opensubtitles.org";
@@ -22,10 +23,7 @@ const DEFAULT_OS_STREMIO_BASE = "https://opensubtitles-v3.strem.io";
 const DEFAULT_OS_UTF8_DL_BASE =
   "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file";
 
-/**
- * Streaming service / network tags that have distinct intro timings (e.g., Netflix vs. Amazon vs. Apple TV+).
- */
-const SERVICE_TOKENS = [
+const SERVICE_TOKENS: string[] = [
   "amzn",
   "nf",
   "atvp",
@@ -42,10 +40,7 @@ const SERVICE_TOKENS = [
   "bglobal",
 ];
 
-/**
- * Equivalent release group aliases (e.g., YIFY rebranded to YTS / YTS.MX / YTS.LT / YTS.AM).
- */
-const RELEASE_GROUP_ALIASES = {
+const RELEASE_GROUP_ALIASES: Record<string, string> = {
   yify: "yify",
   yts: "yify",
   "yts.mx": "yify",
@@ -54,7 +49,35 @@ const RELEASE_GROUP_ALIASES = {
   "yts.ag": "yify",
 };
 
-function canonicalizeGroup(group) {
+interface ReleaseFamilyDescriptor {
+  familyKey: string;
+  formatBucket: string;
+  formatClass: string;
+  formatLabel: string;
+  group: string | null;
+  cleanReleaseName: string;
+}
+
+interface ScoredCandidate {
+  cand: SubtitleCandidate;
+  exactSyncScore: number;
+  familyRankScore: number;
+  desc: ReleaseFamilyDescriptor;
+}
+
+interface OsV3SubtitleItem {
+  id?: string;
+  lang?: string;
+  url?: string;
+  subtitleFileName?: string;
+  movieReleaseName?: string;
+  releaseGroup?: string;
+  releaseFormat?: string;
+  g?: string | number;
+  m?: string;
+}
+
+function canonicalizeGroup(group: string | null | undefined): string | null {
   if (!group) return null;
   const lower = group.toLowerCase().trim();
   return RELEASE_GROUP_ALIASES[lower] || lower;
@@ -63,11 +86,9 @@ function canonicalizeGroup(group) {
 /**
  * Normalize a filename/release string into lowercase tokens and extract release group & format metadata.
  */
-export function parseReleaseMetadata(filename) {
+export function parseReleaseMetadata(filename: string | null | undefined): ReleaseMetadata | null {
   if (!filename) return null;
 
-  // Strip known tracker watermarks (like [EZTVx.to], [TGx], [rartv], [ettv], [YTS.MX])
-  // WITHOUT wiping out QxR/Tigole style release brackets like `[1080p BluRay x265 Tigole]`!
   const withoutExt = filename
     .replace(/\.(mkv|mp4|avi|mov|webm|srt|sub|ass|vtt)$/i, "")
     .replace(
@@ -89,7 +110,7 @@ export function parseReleaseMetadata(filename) {
     "eng", "en", "heb", "he", "hi", "sdh", "sub", "subs", "srt", "1", "5", "7", "2", "0",
   ]);
 
-  let releaseGroup = null;
+  let releaseGroup: string | null = null;
   const cleanedForGroup = withoutExt.replace(/[)\]]+$/, "").trim();
   const groupMatch = cleanedForGroup.match(/-\s*([A-Za-z0-9]+)$/);
   if (groupMatch) {
@@ -119,8 +140,7 @@ export function parseReleaseMetadata(filename) {
     releaseGroup = "yify";
   }
 
-  // Canonicalize rip format class (web vs bluray vs hdtv vs dvd)
-  let formatClass = null;
+  let formatClass: ReleaseMetadata["formatClass"] = null;
   if (tokenSet.has("bluray") || tokenSet.has("bdrip") || tokenSet.has("brrip") || tokenSet.has("remux")) {
     formatClass = "bluray";
   } else if (
@@ -136,7 +156,6 @@ export function parseReleaseMetadata(filename) {
     formatClass = "dvd";
   }
 
-  // Detect streaming service origin (AMZN, NF, ATVP, DSNP, etc.)
   const service = SERVICE_TOKENS.find((s) => tokenSet.has(s)) || null;
 
   return {
@@ -151,17 +170,13 @@ export function parseReleaseMetadata(filename) {
 }
 
 /**
- * Strict sync verification between the user's playing video (`videoHash`, `videoSize`, `filename`)
- * and a candidate English subtitle from OpenSubtitles.
- *
- * Returns a positive score (`>= 200`) ONLY if the subtitle is verified to match the playing stream:
- * - Score 1000+: Matched by OpenSubtitles `moviehash` (exact 64-bit byte hash of the video file!)
- * - Score 500+: Exact normalized filename stem match (or explicitly listed in `SubAuthorComment`)
- * - Score 350+: Exact release group match (e.g., `-FLUX`, `-NTb`, `-MeGusta`, `YIFY`/`YTS`)
- * - Score 220+: Exact streaming service (`AMZN`, `NF`, `ATVP`, `DSNP`) + `WEB` format match
- * - Score 0: Not an exact sync match for the current filename/hash.
+ * Strict sync verification between the playing video (`videoHash`, `filename`)
+ * and a candidate English subtitle.
  */
-export function scoreSubtitleSync(candidate, videoContext) {
+export function scoreSubtitleSync(
+  candidate: SubtitleCandidate,
+  videoContext: { videoHash: string | null; videoSize?: number | null; filename: string | null }
+): number {
   if (candidate.SubAutoTranslation === "1" || candidate.SubForeignPartsOnly === "1") {
     return 0;
   }
@@ -171,10 +186,12 @@ export function scoreSubtitleSync(candidate, videoContext) {
 
   const matchedByHex =
     candidate.MatchedBy === "moviehash" ||
-    (videoHash &&
-      candidate.MovieHash &&
-      candidate.MovieHash !== "0" &&
-      candidate.MovieHash.toLowerCase() === videoHash.toLowerCase()) ||
+    Boolean(
+      videoHash &&
+        candidate.MovieHash &&
+        candidate.MovieHash !== "0" &&
+        candidate.MovieHash.toLowerCase() === videoHash.toLowerCase()
+    ) ||
     candidate.m === "h";
 
   let syncScore = 0;
@@ -205,10 +222,11 @@ export function scoreSubtitleSync(candidate, videoContext) {
 
     const commentHasExactFilename =
       reqMeta.lower.length >= 8 && authorComment.includes(reqMeta.lower);
-    const commentHasReleaseGroup =
+    const commentHasReleaseGroup = Boolean(
       reqMeta.releaseGroup &&
-      reqMeta.releaseGroup.length >= 3 &&
-      new RegExp(`[-.\\s]${reqMeta.releaseGroup}\\b`, "i").test(authorComment);
+        reqMeta.releaseGroup.length >= 3 &&
+        new RegExp(`[-.\\s]${reqMeta.releaseGroup}\\b`, "i").test(authorComment)
+    );
 
     if (
       (subMeta && subMeta.lower === reqMeta.lower) ||
@@ -243,23 +261,19 @@ export function scoreSubtitleSync(candidate, videoContext) {
   return syncScore + computeQualityBonus(candidate);
 }
 
-function computeQualityBonus(candidate) {
+function computeQualityBonus(candidate: SubtitleCandidate): number {
   let bonus = 0;
   const isHi = candidate.SubHearingImpaired === "1" || candidate.SubHearingImpaired === 1;
   if (!isHi) bonus += 40;
   if (candidate.SubFromTrusted === "1" || candidate.UserRank === "trusted") bonus += 15;
-  const downloads = parseInt(candidate.SubDownloadsCnt || "0", 10);
+  const downloads = parseInt(String(candidate.SubDownloadsCnt || "0"), 10);
   if (downloads > 0) {
     bonus += Math.min(20, Math.log10(downloads + 1) * 4);
   }
   return bonus;
 }
 
-/**
- * Compute a release-family signature for deduplicating OpenSubtitles candidates into genuinely
- * distinct timing editions (e.g., `web:amzn`, `bluray:yify`, `dvd`, or distinct `SubTSGroup`).
- */
-function getReleaseFamilyDescriptor(cand) {
+function getReleaseFamilyDescriptor(cand: SubtitleCandidate): ReleaseFamilyDescriptor {
   const subFile = cand.SubFileName || cand.subtitleFileName || "";
   const movieRel = cand.MovieReleaseName || cand.movieReleaseName || "";
   const meta = parseReleaseMetadata(movieRel || subFile) || parseReleaseMetadata(subFile);
@@ -287,13 +301,11 @@ function getReleaseFamilyDescriptor(cand) {
             ? "HDTV"
             : "Standard";
 
-  // Family key ensures we pick genuinely different timing masters (never 2 BluRay rips from the same timing group)
   const tsGroup = cand.SubTSGroup ? `ts${cand.SubTSGroup}` : null;
   const familyKey = `${formatClass}:${service || ""}:${tsGroup || (group ? group.toLowerCase() : "generic")}`;
-  // Coarser bucket (`bluray`, `web:AMZN`, `web:`, `dvd`, `hdtv`) so we prefer different format classes first!
   const formatBucket = `${formatClass}:${service || ""}`;
 
-  const cleanReleaseName = (movieRel || subFile || String(cand.IDSubtitleFile))
+  const cleanReleaseName = (movieRel || subFile || String(cand.IDSubtitleFile || ""))
     .replace(/\.(srt|sub)$/i, "")
     .trim();
 
@@ -310,14 +322,18 @@ function getReleaseFamilyDescriptor(cand) {
 /**
  * Parse Stremio's `id` and `extra` parameters.
  */
-export function parseStremioRequest(type, rawId, rawExtra = "") {
+export function parseStremioRequest(
+  type: string,
+  rawId: string,
+  rawExtra = ""
+): StremioRequestContext {
   const decodedId = decodeURIComponent(rawId || "").replace(/\.json$/i, "");
   const parts = decodedId.split(":");
 
-  let imdbId = null;
-  let kitsuId = null;
-  let season = null;
-  let episode = null;
+  let imdbId: string | null = null;
+  let kitsuId: string | null = null;
+  let season: number | null = null;
+  let episode: number | null = null;
 
   if (parts[0].startsWith("tt")) {
     imdbId = parts[0];
@@ -330,9 +346,12 @@ export function parseStremioRequest(type, rawId, rawExtra = "") {
     episode = parts[2] ? parseInt(parts[2], 10) : 1;
   }
 
-  const extraParams = new URLSearchParams(decodeURIComponent(rawExtra || "").replace(/\.json$/i, ""));
+  const extraParams = new URLSearchParams(
+    decodeURIComponent(rawExtra || "").replace(/\.json$/i, "")
+  );
   const videoHash = extraParams.get("videoHash") || null;
-  const videoSize = extraParams.get("videoSize") ? parseInt(extraParams.get("videoSize"), 10) : null;
+  const videoSizeRaw = extraParams.get("videoSize");
+  const videoSize = videoSizeRaw ? parseInt(videoSizeRaw, 10) : null;
   const filename = extraParams.get("filename") || null;
 
   return {
@@ -348,13 +367,14 @@ export function parseStremioRequest(type, rawId, rawExtra = "") {
 }
 
 /**
- * Query OpenSubtitles REST API + Stremio OpenSubtitles v3 and return up to `maxOptions` (default 3)
- * genuinely distinct English subtitle release options:
- * - Option 1 (if matched): The verified Exact Hash / Exact Release match (`★ Synced • ...`).
- * - Up to 2 distinct alternative release masters (different format class / timing group, e.g. BluRay vs WEB-DL vs DVD)
- *   so the user can always pick an alternative or manually sync if the torrent filename was unlabelled.
+ * Query OpenSubtitles + parallel external provider (e.g. Plexio) + fallback backup providers
+ * (SubDL / WatchSoMuch) and return up to `maxOptions` best-matched English subtitle options.
  */
-export async function findEnglishSubtitleOptions(reqContext, env = {}, maxOptions = 3) {
+export async function findEnglishSubtitleOptions(
+  reqContext: StremioRequestContext,
+  env: Partial<Env> = {},
+  maxOptions = 3
+): Promise<SubtitleOption[]> {
   const { imdbId, season, episode, videoHash, videoSize, filename } = reqContext;
 
   const osRestBase = (env?.OS_REST_BASE || DEFAULT_OS_REST_BASE).replace(/\/+$/, "");
@@ -362,11 +382,16 @@ export async function findEnglishSubtitleOptions(reqContext, env = {}, maxOption
   const osUtf8DlBase = (env?.OS_UTF8_DL_BASE || DEFAULT_OS_UTF8_DL_BASE).replace(/\/+$/, "");
   const userAgent = env?.OS_USER_AGENT || DEFAULT_USER_AGENT;
 
-  const candidates = [];
-  const debugSources = { restCount: 0, v3Count: 0, restStatus: null, v3Status: null };
-  const searchTasks = [];
+  const candidates: SubtitleCandidate[] = [];
+  const debugSources: DebugSources = {
+    restCount: 0,
+    v3Count: 0,
+    restStatus: null,
+    v3Status: null,
+  };
+  const searchTasks: Array<Promise<void>> = [];
 
-  // 1. Query OpenSubtitles REST API by exact `moviehash` + `moviebytesize`
+  // 1. OpenSubtitles REST API by exact `moviehash` + `moviebytesize`
   if (videoHash) {
     const hashUrl =
       `${osRestBase}/search/` +
@@ -374,17 +399,19 @@ export async function findEnglishSubtitleOptions(reqContext, env = {}, maxOption
       `moviehash-${videoHash.toLowerCase()}/sublanguageid-eng`;
 
     searchTasks.push(
-      fetchJsonWithTimeout(hashUrl, { "X-User-Agent": userAgent }, 4500).then((res) => {
-        if (Array.isArray(res?.data)) {
-          candidates.push(...res.data);
-          debugSources.restCount += res.data.length;
+      fetchJsonWithTimeout<SubtitleCandidate[]>(hashUrl, { "X-User-Agent": userAgent }, 4500).then(
+        (res) => {
+          if (Array.isArray(res?.data)) {
+            candidates.push(...res.data);
+            debugSources.restCount += res.data.length;
+          }
+          debugSources.restStatus = res?.status ?? null;
         }
-        debugSources.restStatus = res?.status;
-      })
+      )
     );
   }
 
-  // 2. Query OpenSubtitles REST API by IMDb ID (+ season/episode)
+  // 2. OpenSubtitles REST API by IMDb ID (+ season/episode)
   if (imdbId) {
     const numericImdb = imdbId.replace(/^tt0*/, "");
     let imdbUrl = `${osRestBase}/search/`;
@@ -394,17 +421,19 @@ export async function findEnglishSubtitleOptions(reqContext, env = {}, maxOption
     imdbUrl += `sublanguageid-eng`;
 
     searchTasks.push(
-      fetchJsonWithTimeout(imdbUrl, { "X-User-Agent": userAgent }, 4500).then((res) => {
-        if (Array.isArray(res?.data)) {
-          candidates.push(...res.data);
-          debugSources.restCount += res.data.length;
+      fetchJsonWithTimeout<SubtitleCandidate[]>(imdbUrl, { "X-User-Agent": userAgent }, 4500).then(
+        (res) => {
+          if (Array.isArray(res?.data)) {
+            candidates.push(...res.data);
+            debugSources.restCount += res.data.length;
+          }
+          debugSources.restStatus = res?.status ?? null;
         }
-        debugSources.restStatus = res?.status;
-      })
+      )
     );
   }
 
-  // 3. Query Stremio's native OpenSubtitles v3 mirror in parallel
+  // 3. Stremio's native OpenSubtitles v3 mirror in parallel
   if (imdbId) {
     const stremioId = season != null && episode != null ? `${imdbId}:${season}:${episode}` : imdbId;
     const extraPath = videoHash
@@ -413,8 +442,8 @@ export async function findEnglishSubtitleOptions(reqContext, env = {}, maxOption
     const osV3Url = `${osStremioBase}/subtitles/${reqContext.type}/${stremioId}${extraPath}.json`;
 
     searchTasks.push(
-      fetchJsonWithTimeout(osV3Url, {}, 4000).then((res) => {
-        debugSources.v3Status = res?.status;
+      fetchJsonWithTimeout<{ subtitles?: OsV3SubtitleItem[] }>(osV3Url, {}, 4000).then((res) => {
+        debugSources.v3Status = res?.status ?? null;
         const data = res?.data;
         if (data && Array.isArray(data.subtitles)) {
           for (const s of data.subtitles) {
@@ -442,8 +471,7 @@ export async function findEnglishSubtitleOptions(reqContext, env = {}, maxOption
     );
   }
 
-  // 3b. Query configured EXTERNAL_SUB_PROVIDER_URL (e.g., Plexio) in parallel with OpenSubtitles
-  // so local Plex sidecar/embedded tracks with `m: "h"` win immediately with Exact Sync priority!
+  // 3b. Configured EXTERNAL_SUB_PROVIDER_URL (e.g., Plexio) in parallel with OpenSubtitles
   if (env?.EXTERNAL_SUB_PROVIDER_URL) {
     searchTasks.push(
       fetchExternalCandidates(reqContext, env, debugSources).then((cands) => {
@@ -456,8 +484,7 @@ export async function findEnglishSubtitleOptions(reqContext, env = {}, maxOption
 
   await Promise.allSettled(searchTasks);
 
-  // 4. Fallback-only backup providers (SubDL + WatchSoMuch)
-  // Only triggered when primary OpenSubtitles + External returned 0 results!
+  // 4. Fallback-only backup providers (SubDL + WatchSoMuch) when primary returned 0 results
   if (candidates.length === 0) {
     const backupCands = await fetchBackupCandidates(reqContext, env, debugSources);
     if (backupCands.length > 0) {
@@ -469,9 +496,7 @@ export async function findEnglishSubtitleOptions(reqContext, env = {}, maxOption
 
   if (candidates.length === 0) return [];
 
-  // Merge candidates by IDSubtitleFile so rich metadata from OpenSubtitles REST (`SubAuthorComment`,
-  // `SubHearingImpaired`, `SubDownloadsCnt`) is preserved alongside `DirectUtf8Url` and `SubTSGroup`.
-  const byFileId = new Map();
+  const byFileId = new Map<string, SubtitleCandidate>();
   for (const cand of candidates) {
     const fileId = String(cand.IDSubtitleFile || "");
     if (!fileId) continue;
@@ -491,28 +516,25 @@ export async function findEnglishSubtitleOptions(reqContext, env = {}, maxOption
   }
 
   const reqMeta = parseReleaseMetadata(filename);
-  const scoredCandidates = [];
+  const scoredCandidates: ScoredCandidate[] = [];
 
   for (const [, cand] of byFileId.entries()) {
     if (cand.SubFormat && cand.SubFormat.toLowerCase() !== "srt") continue;
     if (cand.SubAutoTranslation === "1" || cand.SubForeignPartsOnly === "1") continue;
 
     if (season != null && cand.SeriesSeason && String(cand.SeriesSeason) !== "0") {
-      if (parseInt(cand.SeriesSeason, 10) !== season) continue;
+      if (parseInt(String(cand.SeriesSeason), 10) !== season) continue;
     }
     if (episode != null && cand.SeriesEpisode && String(cand.SeriesEpisode) !== "0") {
-      if (parseInt(cand.SeriesEpisode, 10) !== episode) continue;
+      if (parseInt(String(cand.SeriesEpisode), 10) !== episode) continue;
     }
 
     const exactSyncScore = scoreSubtitleSync(cand, { videoHash, videoSize, filename });
     const desc = getReleaseFamilyDescriptor(cand);
 
-    // Base quality score for ranking the best representative within each distinct release family
     let familyRankScore = computeQualityBonus(cand);
-    // Prefer candidates that actually specify a known rip format / release group
     if (desc.formatClass !== "standard") familyRankScore += 25;
     if (desc.group) familyRankScore += 15;
-    // Slight boost if formatClass matches the user's video formatClass
     if (reqMeta?.formatClass && desc.formatClass === reqMeta.formatClass) {
       familyRankScore += 30;
     }
@@ -527,18 +549,16 @@ export async function findEnglishSubtitleOptions(reqContext, env = {}, maxOption
 
   if (scoredCandidates.length === 0) return [];
 
-  // Sort primarily by exactSyncScore descending, then by familyRankScore descending
   scoredCandidates.sort((a, b) => {
     if (b.exactSyncScore !== a.exactSyncScore) return b.exactSyncScore - a.exactSyncScore;
     return b.familyRankScore - a.familyRankScore;
   });
 
-  const selected = [];
-  const usedFamilyKeys = new Set();
-  const usedFormatBuckets = new Set();
-  const usedReleaseNames = new Set();
+  const selected: SubtitleOption[] = [];
+  const usedFamilyKeys = new Set<string>();
+  const usedFormatBuckets = new Set<string>();
+  const usedReleaseNames = new Set<string>();
 
-  // Pass 1: If we have an Exact Sync match (`exactSyncScore >= 200`), always include the #1 exact match first!
   if (scoredCandidates[0].exactSyncScore >= 200) {
     const top = scoredCandidates[0];
     selected.push(buildOptionOutput(top, osUtf8DlBase, true));
@@ -547,7 +567,6 @@ export async function findEnglishSubtitleOptions(reqContext, env = {}, maxOption
     usedReleaseNames.add(top.desc.cleanReleaseName.toLowerCase());
   }
 
-  // Pass 2: Pick up to `maxOptions` genuinely distinct release formats (`formatBucket` differs: e.g. BluRay vs WEB-DL vs DVDRip)
   for (const item of scoredCandidates) {
     if (selected.length >= maxOptions) break;
     const relKey = item.desc.cleanReleaseName.toLowerCase();
@@ -559,7 +578,6 @@ export async function findEnglishSubtitleOptions(reqContext, env = {}, maxOption
     usedReleaseNames.add(relKey);
   }
 
-  // Pass 3: If we still have fewer than `maxOptions` and there are other distinct timing groups (`SubTSGroup` / release group), add up to `maxOptions`
   for (const item of scoredCandidates) {
     if (selected.length >= maxOptions) break;
     const relKey = item.desc.cleanReleaseName.toLowerCase();
@@ -573,23 +591,28 @@ export async function findEnglishSubtitleOptions(reqContext, env = {}, maxOption
   return selected;
 }
 
-/**
- * Backwards-compatible helper returning the single top subtitle option (or `null`).
- */
-export async function findSyncedEnglishSubtitle(reqContext, strictSyncOnly = true, env = {}) {
+export async function findSyncedEnglishSubtitle(
+  reqContext: StremioRequestContext,
+  strictSyncOnly = true,
+  env: Partial<Env> = {}
+): Promise<SubtitleOption | null> {
   const options = await findEnglishSubtitleOptions(reqContext, env, 3);
   if (options.length === 0) return null;
   if (strictSyncOnly && !options[0].isExactMatch) return null;
   return options[0];
 }
 
-function buildOptionOutput(item, osUtf8DlBase, isExactMatch) {
+function buildOptionOutput(
+  item: ScoredCandidate,
+  osUtf8DlBase: string,
+  isExactMatch: boolean
+): SubtitleOption {
   const { cand, exactSyncScore, familyRankScore, desc } = item;
-  const fileId = String(cand.IDSubtitleFile);
+  const fileId = String(cand.IDSubtitleFile || "");
   const utf8DownloadUrl = cand.DirectUtf8Url || `${osUtf8DlBase}/${fileId}`;
   const isHashMatch = exactSyncScore >= 1000;
 
-  let syncType;
+  let syncType: string;
   if (isHashMatch) {
     syncType = `★ Exact Hash • ${desc.formatLabel}`;
   } else if (isExactMatch) {
@@ -612,14 +635,22 @@ function buildOptionOutput(item, osUtf8DlBase, isExactMatch) {
 }
 
 /**
- * Download the raw English `.srt` text from the resolved source.
+ * Download the raw English `.srt` text from the resolved source (supports raw SRT, `.zip` season packs, and `.gz`).
  */
-export async function downloadEnglishSrt(sourceInfo, env = {}) {
+export async function downloadEnglishSrt(
+  sourceInfo: SubtitleTokenPayload,
+  env: Partial<Env> = {}
+): Promise<string> {
   const userAgent = env?.OS_USER_AGENT || DEFAULT_USER_AGENT;
-  // 1. Primary: Direct UTF-8 URL (OpenSubtitles `subs5.strem.io`, SubDL `.zip`, WatchSoMuch, or external addon)
+
   try {
     let dlUrl = sourceInfo.downloadUrl;
-    if (dlUrl && dlUrl.includes("dl.subdl.com") && env?.SUBDL_API_KEY && !dlUrl.includes("api_key=")) {
+    if (
+      dlUrl &&
+      dlUrl.includes("dl.subdl.com") &&
+      env?.SUBDL_API_KEY &&
+      !dlUrl.includes("api_key=")
+    ) {
       dlUrl += (dlUrl.includes("?") ? "&" : "?") + `api_key=${encodeURIComponent(env.SUBDL_API_KEY)}`;
     }
 
@@ -639,11 +670,10 @@ export async function downloadEnglishSrt(sourceInfo, env = {}) {
         }
       }
     }
-  } catch (_) {
+  } catch {
     // Fallback below
   }
 
-  // 2. Fallback: OpenSubtitles `.gz` link decompressed via Web `DecompressionStream`
   if (sourceInfo.fallbackGzUrl) {
     const resp = await fetchWithTimeout(
       sourceInfo.fallbackGzUrl,
@@ -663,7 +693,11 @@ export async function downloadEnglishSrt(sourceInfo, env = {}) {
   throw new Error(`Failed to download English subtitle file ${sourceInfo.fileId}`);
 }
 
-async function fetchWithTimeout(url, headers = {}, timeoutMs = 5000) {
+async function fetchWithTimeout(
+  url: string,
+  headers: Record<string, string> = {},
+  timeoutMs = 5000
+): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -680,12 +714,17 @@ async function fetchWithTimeout(url, headers = {}, timeoutMs = 5000) {
   }
 }
 
-async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = 5000) {
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  headers: Record<string, string> = {},
+  timeoutMs = 5000
+): Promise<{ status: number | string; data: T | null }> {
   try {
     const resp = await fetchWithTimeout(url, headers, timeoutMs);
     if (!resp.ok) return { status: resp.status, data: null };
-    return { status: resp.status, data: await resp.json() };
+    return { status: resp.status, data: (await resp.json()) as T };
   } catch (err) {
-    return { status: err?.message || "error", data: null };
+    const msg = err instanceof Error ? err.message : "error";
+    return { status: msg, data: null };
   }
 }

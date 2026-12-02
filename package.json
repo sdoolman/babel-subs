@@ -1,15 +1,19 @@
 {
   "name": "idk-subs",
-  "version": "3.4.1",
-  "description": "Zero-maintenance Cloudflare Worker Stremio addon for AI-adapted Hebrew subtitles powered by Gemma 4 & SubtitleEdit (libse)",
+  "version": "3.5.0",
+  "description": "Zero-maintenance TypeScript Cloudflare Worker Stremio addon for AI-adapted Hebrew subtitles powered by Gemma 4 & SubtitleEdit (libse)",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "node --test test/subedit.test.js"
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/subedit.test.ts"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250214.0",
+    "@types/node": "^22.13.0",
+    "typescript": "^5.7.3",
     "wrangler": "^3.109.0"
   }
 }

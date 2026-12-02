@@ -1,4 +1,4 @@
-name: Test & Deploy Cloudflare Worker
+name: Typecheck, Test & Deploy Cloudflare Worker
 
 on:
   push:
@@ -10,7 +10,7 @@ on:
 
 jobs:
   test-and-deploy:
-    name: Run SubtitleEdit Unit Tests & Deploy to Cloudflare Workers
+    name: TypeScript Check, Unit Tests & Deploy
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -25,8 +25,14 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Install dev dependencies (TypeScript & Worker types)
+        run: npm install
+
+      - name: Strict TypeScript Typecheck
+        run: npm run typecheck
+
       - name: Run SubtitleEdit (libse) & Sync Gate Unit Tests
-        run: node --test test/subedit.test.js
+        run: npm test
 
       - name: Deploy to Cloudflare Workers
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'

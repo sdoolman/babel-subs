@@ -1,20 +1,5 @@
 /**
- * Content-Adaptive, Token-Miser Cloudflare Workers AI (`@cf/google/gemma-4-26b-a4b-it`) Subtitle Pool
- *
- * Key optimizations:
- * 1. Deterministic SubtitleEdit (`libse`) pre-processing (`cleanCueForTranslation`):
- *    - Strips `[HI]`/`(SDH)` tags, music lyrics, uploader credits/watermarks, and `SPEAKER:` labels
- *      BEFORE calling AI so we never burn tokens on non-dialogue clutter.
- * 2. Non-Translatable Cue Bypass + Exact Duplicate Deduplication:
- *    - Pure numbers/punctuation (`"1993"`, `"..."`, `"?!"`) bypass AI (`0` tokens).
- *    - Repeated standalone lines across the episode/movie (`"What?"`, `"No."`, `"Okay."`, `"Thank you."`)
- *      are translated ONLY ONCE and mapped back to all duplicate timestamps (saving 10–18% of tokens).
- * 3. Content-Adaptive Scene Batching (Target 75–110 cues/batch, capped at <= 25 subrequests):
- *    - Dynamically sizes batches based on total cue count and natural scene gaps (`>= 2.5s` silence)
- *      so even a 3-hour movie (2,000+ cues) never exceeds Cloudflare's 50-subrequest limit and
- *      cuts system-prompt repetition overhead by ~85%.
- * 4. Compact System Prompt (~55 tokens) + `reasoning_effort: "none"` (`enable_thinking: false`).
- * 5. Post-processes every cue with SubtitleEdit `AutoBreakLine` + Unicode RLM (`\u200F`) BiDi wrapping.
+ * Content-Adaptive, Token-Miser Cloudflare Workers AI Subtitle Adaptation Pool (`src/translator.ts`)
  */
 
 import {
@@ -22,44 +7,37 @@ import {
   serializeSrt,
   cleanCueForTranslation,
   postProcessHebrewCue,
-} from "./subedit.js";
+} from "./subedit.ts";
+import type { AdaptOptions, AdaptResult, CleanedCue, Env } from "./types.ts";
 
 const DEFAULT_MODEL = "@cf/google/gemma-4-26b-a4b-it";
 
-/**
- * Ultra-compact system prompt (~55 tokens) to minimize per-batch token overhead while enforcing
- * Ktuvit/Wizdom Israeli Hebrew adaptation rules.
- */
 const SYSTEM_PROMPT = `Translate numbered English subtitle lines into natural spoken Israeli Hebrew.
 Rules:
 1. Output ONLY: [ID] Hebrew text (keep exact IDs, 1 line per ID).
 2. Infer speaker/listener gender from scene context; use idiomatic Hebrew.
 3. If input has " // " (2 speakers), output "- speaker1 // - speaker2".`;
 
-/**
- * Check if a cleaned cue contains no alphabetic words (e.g. pure numbers, symbols, timestamps like "1993", "10:00", "...").
- */
-function hasTranslatableWords(text) {
+function hasTranslatableWords(text: string): boolean {
   return /[A-Za-z]/.test(text);
 }
 
 /**
- * Partition unique cues into content-adaptive scene batches:
- * - Scales target batch size (`min 65`, `max 110`) so total batches never exceed `maxBatches` (24),
- *   guaranteeing we stay well under Cloudflare Free Tier's 50-subrequest limit even on 3-hour movies!
- * - Snaps batch boundaries to natural scene breaks (gaps >= 2500ms between consecutive cues) within
- *   the last 20% of the batch so conversations aren't split mid-sentence.
+ * Partition cues into content-adaptive scene batches snapped to natural scene breaks (>= 2.5s silence).
  */
-export function partitionIntoSceneBatches(cues, preferredBatchSize = 45, maxBatches = 35) {
+export function partitionIntoSceneBatches<T extends { startMs?: number; endMs?: number }>(
+  cues: T[],
+  preferredBatchSize = 45,
+  maxBatches = 35
+): T[][] {
   if (cues.length === 0) return [];
 
-  // Dynamically adapt batch size to content length so `batches.length <= maxBatches`
   const adaptiveSize = Math.max(
     preferredBatchSize,
     Math.min(100, Math.ceil(cues.length / maxBatches))
   );
 
-  const batches = [];
+  const batches: T[][] = [];
   let i = 0;
 
   while (i < cues.length) {
@@ -69,8 +47,7 @@ export function partitionIntoSceneBatches(cues, preferredBatchSize = 45, maxBatc
       break;
     }
 
-    let endIdx = i + adaptiveSize;
-    // Look for a natural scene transition (gap >= 2500ms) in the window [endIdx - 12, endIdx + 8]
+    const endIdx = i + adaptiveSize;
     const searchStart = Math.max(i + Math.floor(adaptiveSize * 0.75), endIdx - 12);
     const searchEnd = Math.min(cues.length - 1, endIdx + 8);
 
@@ -93,38 +70,41 @@ export function partitionIntoSceneBatches(cues, preferredBatchSize = 45, maxBatc
 }
 
 /**
- * Full end-to-end English SRT -> Adapted Israeli Hebrew SRT pipeline.
+ * Full end-to-end English SRT -> Adapted Israeli Hebrew SRT pipeline with resumable checkpoint support.
  */
-export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
+export async function adaptSrtToHebrew(
+  rawEnglishSrt: string,
+  env: Partial<Env>,
+  options: AdaptOptions = {}
+): Promise<AdaptResult> {
   const model = options.model || env?.AI_MODEL || DEFAULT_MODEL;
-  const preferredBatchSize = parseInt(options.batchSize || env?.BATCH_SIZE || "45", 10);
-  const maxConcurrency = parseInt(options.maxConcurrency || env?.MAX_CONCURRENT_BATCHES || "35", 10);
+  const preferredBatchSize = parseInt(String(options.batchSize || env?.BATCH_SIZE || "35"), 10);
+  const maxConcurrency = parseInt(
+    String(options.maxConcurrency || env?.MAX_CONCURRENT_BATCHES || "35"),
+    10
+  );
   const singleLineMaxLength = parseInt(
-    options.singleLineMaxLength || env?.SINGLE_LINE_MAX_LENGTH || "42",
+    String(options.singleLineMaxLength || env?.SINGLE_LINE_MAX_LENGTH || "42"),
     10
   );
 
-  // 1. Parse raw English SRT
   const rawCues = parseSrt(rawEnglishSrt);
   if (rawCues.length === 0) {
     throw new Error("Source English SRT contained no valid subtitle cues.");
   }
 
-  // 2. Deterministic SubtitleEdit (`libse`) pre-processing + Exact-Duplicate Deduplication
-  const cleanedCues = [];
-  const uniqueCuesToTranslate = [];
-  // Normalize short/repeated standalone lines (<= 45 chars) so identical lines ("What?", "No!", "Thank you.")
-  // across the movie are only sent to the LLM once! (Longer context-dependent lines keep their scene slot.)
-  const seenShortLines = new Map(); // normalizedKey -> canonical cue.id
-  const duplicateToCanonicalId = new Map(); // cue.id -> canonical cue.id
-  const passthroughMap = new Map(); // cue.id -> non-alphabetic text ("1993", "...")
+  const cleanedCues: CleanedCue[] = [];
+  const uniqueCuesToTranslate: CleanedCue[] = [];
+  const seenShortLines = new Map<string, number>();
+  const duplicateToCanonicalId = new Map<number, number>();
+  const passthroughMap = new Map<number, string>();
 
   for (const cue of rawCues) {
     const cleanedText = cleanCueForTranslation(cue.text);
-    if (!cleanedText) continue; // Pure HI tag / music / credit watermark -> drop (0 tokens!)
+    if (!cleanedText) continue;
 
     const id = cleanedCues.length + 1;
-    const item = {
+    const item: CleanedCue = {
       id,
       startTime: cue.startTime,
       endTime: cue.endTime,
@@ -141,7 +121,7 @@ export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
 
     const normKey = cleanedText.toLowerCase().replace(/\s+/g, " ").trim();
     if (normKey.length <= 45 && seenShortLines.has(normKey)) {
-      duplicateToCanonicalId.set(id, seenShortLines.get(normKey));
+      duplicateToCanonicalId.set(id, seenShortLines.get(normKey)!);
     } else {
       if (normKey.length <= 45) {
         seenShortLines.set(normKey, id);
@@ -154,33 +134,26 @@ export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
     throw new Error("All cues were empty after SubtitleEdit HI/SDH cleanup.");
   }
 
-  // 3. Seed `translatedMap` from passthrough + any saved KV checkpoint (`existingTranslations`)
-  const translatedMap = new Map(passthroughMap);
+  const translatedMap = new Map<number, string>(passthroughMap);
   if (options.existingTranslations && typeof options.existingTranslations === "object") {
     for (const [k, v] of Object.entries(options.existingTranslations)) {
       if (v) translatedMap.set(Number(k), v);
     }
   }
 
-  // Only translate cues that haven't been translated in a prior checkpoint pass
   const pendingCues = uniqueCuesToTranslate.filter((c) => !translatedMap.has(c.id));
 
-  // Keep batches fast (28-38 cues) so each Gemma 4 batch finishes in ~14-18s (never exceeding
-  // Cloudflare's 30s post-response `waitUntil` window). Cap at 35 batches per pass (< 50 subrequests).
   const batchCap = Math.min(38, Math.max(25, preferredBatchSize));
   const allPendingBatches = partitionIntoSceneBatches(pendingCues, batchCap, 999);
   const batchesThisPass = allPendingBatches.slice(0, 35);
 
-  // 4. Execute batches with a HARD `Promise.race` deadline (`timeBudgetMs`, default 24000ms)
-  // so we ALWAYS stop waiting with ~6s to spare and persist progress/final SRT to KV before
-  // Cloudflare terminates `ctx.waitUntil` at 30s!
   const timeBudgetMs = options.timeBudgetMs || 24000;
   const startTimeMs = Date.now();
   let nextBatchIdx = 0;
   let completedBatches = 0;
   let deadlineReached = false;
 
-  async function worker() {
+  async function worker(): Promise<void> {
     while (nextBatchIdx < batchesThisPass.length && !deadlineReached) {
       if (Date.now() - startTimeMs > timeBudgetMs) {
         break;
@@ -205,7 +178,7 @@ export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
   if (batchesThisPass.length > 0) {
     await Promise.race([
       Promise.all(Array.from({ length: workerCount }, () => worker())),
-      new Promise((resolve) =>
+      new Promise<void>((resolve) =>
         setTimeout(() => {
           deadlineReached = true;
           resolve();
@@ -219,9 +192,7 @@ export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
     uniqueCuesToTranslate.length > 0
       ? Math.round((translatedUniqueCount / uniqueCuesToTranslate.length) * 100)
       : 100;
-  // Mark complete if every remaining batch in the movie was processed (not cut off by the 23s deadline),
-  // OR if >= 92% of unique cues are translated. This prevents a single transient AI batch blip from
-  // trapping a movie in partial state forever!
+
   const allBatchesAttempted =
     !deadlineReached && allPendingBatches.length <= batchesThisPass.length;
   const isComplete =
@@ -229,14 +200,12 @@ export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
     (allPendingBatches.length <= batchesThisPass.length &&
       (completedBatches >= batchesThisPass.length || progressPercent >= 92));
 
-  // 5. Post-process every Hebrew cue with SubtitleEdit `AutoBreakLine` + RLM BiDi fixing
-  const finalCues = [];
+  const finalCues: Array<{ startTime: string; endTime: string; text: string }> = [];
   for (const cue of cleanedCues) {
     const canonicalId = duplicateToCanonicalId.get(cue.id) || cue.id;
     const rawHeb = translatedMap.get(canonicalId);
     if (!rawHeb) continue;
 
-    // Restore 2-speaker dialogue newline if the cue used " // " separator
     const restoredNewlines = rawHeb.includes(" // ")
       ? rawHeb
           .split(" // ")
@@ -257,7 +226,7 @@ export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
     });
   }
 
-  const translatedMapObject = {};
+  const translatedMapObject: Record<number, string> = {};
   for (const [id, heb] of translatedMap.entries()) {
     translatedMapObject[id] = heb;
   }
@@ -274,26 +243,33 @@ export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
   };
 }
 
-/**
- * Translate a single contextual batch of cues using Cloudflare Workers AI (`@cf/google/gemma-4-26b-a4b-it`).
- */
-async function translateBatchWithGemma(batch, env, model) {
+interface WorkersAiResponseShape {
+  response?: string;
+  result?: {
+    response?: string;
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  choices?: Array<{ message?: { content?: string } }>;
+}
+
+async function translateBatchWithGemma(
+  batch: CleanedCue[],
+  env: Partial<Env>,
+  model: string
+): Promise<Map<number, string>> {
   if (!env || !env.AI) {
     throw new Error("Cloudflare Workers AI binding (env.AI) is not configured.");
   }
 
-  // Format batch lines: encode 2-speaker newlines as " // " so each cue is 1 line in the prompt
   const promptLines = batch.map((cue) => {
     const singleLineEng = cue.englishText.replace(/\n/g, " // ");
     return `[${cue.id}] ${singleLineEng}`;
   });
 
   const userPrompt = promptLines.join("\n");
-
-  // Adapt max_tokens to batch size (~22 tokens per Hebrew subtitle line, minimum 1024, max 4096)
   const dynamicMaxTokens = Math.min(4096, Math.max(1024, batch.length * 28));
 
-  const aiPayload = {
+  const aiPayload: Record<string, unknown> = {
     messages: [
       { role: "system", content: SYSTEM_PROMPT },
       { role: "user", content: userPrompt },
@@ -306,7 +282,7 @@ async function translateBatchWithGemma(batch, env, model) {
     aiPayload.chat_template_kwargs = { enable_thinking: false };
   }
 
-  const response = await env.AI.run(model, aiPayload);
+  const response = (await env.AI.run(model, aiPayload)) as string | WorkersAiResponseShape;
 
   const rawOutput =
     typeof response === "string"
@@ -323,18 +299,20 @@ async function translateBatchWithGemma(batch, env, model) {
 /**
  * Parse `[ID] Hebrew text` lines returned by Gemma.
  */
-export function parseBatchOutput(rawOutput, batch) {
-  const resultMap = new Map();
+export function parseBatchOutput(
+  rawOutput: string,
+  batch: Array<{ id: number }>
+): Map<number, string> {
+  const resultMap = new Map<number, string>();
   if (!rawOutput) return resultMap;
 
   const lines = rawOutput.split(/\r?\n/);
-  let currentId = null;
+  let currentId: number | null = null;
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
 
-    // Match `[12] טקסט` or `**[12] טקסט**` or `12. טקסט`
     const cleanedLine = line.replace(/^\*+|\*+$/g, "").trim();
     const match = cleanedLine.match(/^(?:\[(\d+)\]|(\d+)[.):])\s*(.+)$/);
     if (match) {
@@ -343,12 +321,10 @@ export function parseBatchOutput(rawOutput, batch) {
       currentId = id;
       resultMap.set(id, text);
     } else if (currentId !== null && resultMap.has(currentId)) {
-      // If the LLM wrapped a 2-speaker dialogue onto a second line, append it with " // "
       resultMap.set(currentId, `${resultMap.get(currentId)} // ${line}`);
     }
   }
 
-  // Fallback alignment if the LLM omitted bracket numbers
   if (resultMap.size === 0) {
     const nonEmpty = lines.map((l) => l.trim()).filter(Boolean);
     if (nonEmpty.length === batch.length) {

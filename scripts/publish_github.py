@@ -33,15 +33,16 @@ FILES_TO_PUBLISH = [
     ".gitignore",
     "LICENSE",
     "package.json",
+    "tsconfig.json",
     "wrangler.toml",
     "README.md",
-    "src/index.js",
-    "src/subedit.js",
-    "src/sources.js",
-    "src/providers.js",
-    "src/translator.js",
-    "test/subedit.test.js",
-    "scripts/deploy_cloudflare.py",
+    "src/types.ts",
+    "src/index.ts",
+    "src/subedit.ts",
+    "src/sources.ts",
+    "src/providers.ts",
+    "src/translator.ts",
+    "test/subedit.test.ts",
     "scripts/publish_github.py",
     ".github/workflows/deploy.yml",
 ]
@@ -172,7 +173,7 @@ def push_all_files_atomic(gh_user, gh_token, default_branch="main"):
         "POST",
         f"/repos/{gh_user}/{REPO_NAME}/git/trees",
         gh_token,
-        {"base_tree": base_tree_sha, "tree": tree_items},
+        {"tree": tree_items},
     )
 
     new_commit = gh_request(
@@ -180,7 +181,7 @@ def push_all_files_atomic(gh_user, gh_token, default_branch="main"):
         f"/repos/{gh_user}/{REPO_NAME}/git/commits",
         gh_token,
         {
-            "message": "feat: idk-subs v3.0 (Cloudflare Workers AI Gemma 4 + SubtitleEdit libse + CI/CD)",
+            "message": "refactor: migrate to strict TypeScript with CI typecheck & deploy",
             "tree": new_tree["sha"],
             "parents": [latest_commit_sha],
         },

@@ -1,25 +1,45 @@
 /**
- * Portable, Fail-Safe Backup Subtitle Providers (`src/providers.js`)
- *
- * Only invoked as a fallback when primary OpenSubtitles returns 0 English candidates,
- * ensuring 0ms latency overhead on normal titles and full fault isolation (every provider
- * enforces a strict timeout and catches all errors, returning `[]` on failure).
- *
- * Supported providers:
- * 1. `EXTERNAL_SUB_PROVIDER_URL` (env var, comma-separated):
- *    Plug in ANY standard Stremio subtitle addon URL (e.g., your personalized SubDL
- *    `https://stremio.subdl.com/<config>/manifest.json`, SubSense, or a self-hosted
- *    Bazarr/Subliminal bridge). Automatically strips `/manifest.json` if included.
- * 2. `watchsomuch` (enabled via `BACKUP_PROVIDERS = "watchsomuch"`):
- *    Zero-API-key fallback querying `watchsomuch.tv` by IMDb ID + season/episode for
- *    raw UTF-8 `.srt` files (great for reality TV / shows missing from OpenSubtitles).
+ * Portable, Fail-Safe External & Backup Subtitle Providers (`src/providers.ts`)
  */
+
+import type { DebugSources, Env, StremioRequestContext, SubtitleCandidate } from "./types.ts";
+
+interface ExternalStremioSubtitleItem {
+  id?: string;
+  lang?: string;
+  url?: string;
+  movieReleaseName?: string;
+  subtitleFileName?: string;
+  title?: string;
+  releaseGroup?: string;
+  releaseFormat?: string;
+  g?: string | number;
+  m?: string;
+}
+
+interface SubDlSubtitleItem {
+  url?: string;
+  release_name?: string;
+  name?: string;
+  hi?: boolean;
+}
+
+interface ZipEntry {
+  name: string;
+  compressionMethod: number;
+  compressedSize: number;
+  localHeaderOffset: number;
+}
 
 /**
  * Query configured external Stremio subtitle provider(s) (`EXTERNAL_SUB_PROVIDER_URL`) in parallel
- * with OpenSubtitles so local/Plexio sidecar & embedded tracks can win with Exact Sync priority!
+ * with OpenSubtitles so local/Plexio sidecar & embedded tracks win with Exact Sync priority.
  */
-export async function fetchExternalCandidates(reqContext, env = {}, debugSources = {}) {
+export async function fetchExternalCandidates(
+  reqContext: StremioRequestContext,
+  env: Partial<Env> = {},
+  debugSources: Partial<DebugSources> = {}
+): Promise<SubtitleCandidate[]> {
   const externalRaw = (env?.EXTERNAL_SUB_PROVIDER_URL || "").trim();
   if (!externalRaw) return [];
 
@@ -29,7 +49,7 @@ export async function fetchExternalCandidates(reqContext, env = {}, debugSources
     .filter(Boolean);
   if (urls.length === 0) return [];
 
-  const results = [];
+  const results: SubtitleCandidate[] = [];
   await Promise.allSettled(
     urls.map((rawUrl) =>
       fetchExternalStremioProvider(rawUrl, reqContext).then((cands) => {
@@ -44,11 +64,14 @@ export async function fetchExternalCandidates(reqContext, env = {}, debugSources
 /**
  * Query fallback-only backup providers (SubDL + WatchSoMuch) when primary providers return 0 results.
  */
-export async function fetchBackupCandidates(reqContext, env = {}, debugSources = {}) {
-  const tasks = [];
-  const results = [];
+export async function fetchBackupCandidates(
+  reqContext: StremioRequestContext,
+  env: Partial<Env> = {},
+  debugSources: Partial<DebugSources> = {}
+): Promise<SubtitleCandidate[]> {
+  const tasks: Array<Promise<void>> = [];
+  const results: SubtitleCandidate[] = [];
 
-  // 1. SubDL official API v1 (when `SUBDL_API_KEY` Cloudflare Secret is configured)
   if (env?.SUBDL_API_KEY) {
     tasks.push(
       fetchSubDlProvider(reqContext, env).then((cands) => {
@@ -58,7 +81,6 @@ export async function fetchBackupCandidates(reqContext, env = {}, debugSources =
     );
   }
 
-  // 2. Built-in zero-key backup providers (toggled via `BACKUP_PROVIDERS`, default "watchsomuch")
   const enabledBackups = (env?.BACKUP_PROVIDERS ?? "watchsomuch")
     .split(",")
     .map((s) => s.trim().toLowerCase())
@@ -81,14 +103,15 @@ export async function fetchBackupCandidates(reqContext, env = {}, debugSources =
 /**
  * Portable adapter for ANY standard Stremio subtitle addon (`/subtitles/:type/:id/:extra.json`).
  */
-export async function fetchExternalStremioProvider(rawBaseUrl, reqContext) {
+export async function fetchExternalStremioProvider(
+  rawBaseUrl: string,
+  reqContext: StremioRequestContext
+): Promise<SubtitleCandidate[]> {
   const { type, imdbId, kitsuId, season, episode, videoHash, videoSize, filename } = reqContext;
   if (!imdbId && !kitsuId) return [];
 
   try {
-    const baseUrl = rawBaseUrl
-      .replace(/\/manifest\.json$/i, "")
-      .replace(/\/+$/, "");
+    const baseUrl = rawBaseUrl.replace(/\/manifest\.json$/i, "").replace(/\/+$/, "");
 
     const stremioId = imdbId
       ? season != null && episode != null
@@ -96,7 +119,7 @@ export async function fetchExternalStremioProvider(rawBaseUrl, reqContext) {
         : imdbId
       : `kitsu:${kitsuId}${episode != null ? `:${episode}` : ""}`;
 
-    const extraParts = [];
+    const extraParts: string[] = [];
     if (videoHash) extraParts.push(`videoHash=${encodeURIComponent(videoHash)}`);
     if (videoSize) extraParts.push(`videoSize=${videoSize}`);
     if (filename) extraParts.push(`filename=${encodeURIComponent(filename)}`);
@@ -106,18 +129,17 @@ export async function fetchExternalStremioProvider(rawBaseUrl, reqContext) {
     const resp = await fetchWithTimeout(url, { Accept: "application/json" }, 4500);
     if (!resp.ok) return [];
 
-    const data = await resp.json();
+    const data = (await resp.json()) as { subtitles?: ExternalStremioSubtitleItem[] };
     if (!data || !Array.isArray(data.subtitles)) return [];
 
     const parsedBase = new URL(baseUrl);
-    const candidates = [];
+    const candidates: SubtitleCandidate[] = [];
     for (const s of data.subtitles) {
       const lang = String(s.lang || "").toLowerCase();
       if (!s.url || !(lang === "eng" || lang === "en" || lang.startsWith("eng"))) {
         continue;
       }
 
-      // Upgrade http:// -> https:// if the external provider returned an http URL for its own https host (reverse proxy)
       let subUrl = String(s.url);
       if (parsedBase.protocol === "https:" && subUrl.startsWith(`http://${parsedBase.host}/`)) {
         subUrl = "https://" + subUrl.slice("http://".length);
@@ -125,10 +147,7 @@ export async function fetchExternalStremioProvider(rawBaseUrl, reqContext) {
 
       const safeId = `ext-${shortHash(subUrl)}`;
       const releaseName =
-        s.movieReleaseName ||
-        s.subtitleFileName ||
-        s.title ||
-        `${stremioId} (External)`;
+        s.movieReleaseName || s.subtitleFileName || s.title || `${stremioId} (External)`;
 
       candidates.push({
         IDSubtitleFile: safeId,
@@ -146,16 +165,17 @@ export async function fetchExternalStremioProvider(rawBaseUrl, reqContext) {
       });
     }
     return candidates;
-  } catch (_) {
+  } catch {
     return [];
   }
 }
 
 /**
  * Zero-key fallback adapter for WatchSoMuch (`watchsomuch.tv`).
- * Queries by IMDb ID + season/episode and extracts direct UTF-8 `.srt` download links.
  */
-export async function fetchWatchSoMuchProvider(reqContext) {
+export async function fetchWatchSoMuchProvider(
+  reqContext: StremioRequestContext
+): Promise<SubtitleCandidate[]> {
   const { imdbId, season, episode } = reqContext;
   if (!imdbId) return [];
 
@@ -172,17 +192,16 @@ export async function fetchWatchSoMuchProvider(reqContext) {
     const html = await resp.text();
     if (!html) return [];
 
-    // Extract unique English `.srt` URLs (e.g., https://a2.watchsomuch.tv/Subs/01694423-1945353-S16E07-en.srt?title=...)
-    const rx = /href="(https?:\/\/[^"]+\.watchsomuch\.tv\/Subs\/([^"/?#]+-en\.srt)(?:\?[^"]*)?)"/gi;
-    const seenSubIds = new Set();
-    const candidates = [];
-    let match;
+    const rx =
+      /href="(https?:\/\/[^"]+\.watchsomuch\.tv\/Subs\/([^"/?#]+-en\.srt)(?:\?[^"]*)?)"/gi;
+    const seenSubIds = new Set<string>();
+    const candidates: SubtitleCandidate[] = [];
+    let match: RegExpExecArray | null;
 
     while ((match = rx.exec(html)) !== null) {
       const fullUrl = match[1].replace(/&amp;/g, "&");
-      const filenamePart = match[2]; // e.g., 01694423-1945353-S16E07-en.srt
+      const filenamePart = match[2];
 
-      // Deduplicate mirrors (a2.watchsomuch.tv vs b1.watchsomuch.tv point to the same subtitle ID)
       if (seenSubIds.has(filenamePart)) continue;
       seenSubIds.add(filenamePart);
 
@@ -210,7 +229,7 @@ export async function fetchWatchSoMuchProvider(reqContext) {
     }
 
     return candidates;
-  } catch (_) {
+  } catch {
     return [];
   }
 }
@@ -218,7 +237,10 @@ export async function fetchWatchSoMuchProvider(reqContext) {
 /**
  * Official SubDL API v1 adapter (uses server-side `env.SUBDL_API_KEY` secret; never leaks key in URLs).
  */
-export async function fetchSubDlProvider(reqContext, env) {
+export async function fetchSubDlProvider(
+  reqContext: StremioRequestContext,
+  env: Partial<Env>
+): Promise<SubtitleCandidate[]> {
   const { imdbId, season, episode } = reqContext;
   const apiKey = env?.SUBDL_API_KEY;
   if (!imdbId || !apiKey) return [];
@@ -236,19 +258,20 @@ export async function fetchSubDlProvider(reqContext, env) {
     const resp = await fetchWithTimeout(url, { Accept: "application/json" }, 4500);
     if (!resp.ok) return [];
 
-    const data = await resp.json();
+    const data = (await resp.json()) as { status?: boolean; subtitles?: SubDlSubtitleItem[] };
     if (!data?.status || !Array.isArray(data.subtitles)) return [];
 
-    const candidates = [];
+    const candidates: SubtitleCandidate[] = [];
     for (const s of data.subtitles) {
       if (!s.url) continue;
-      // Strip api_key from download URL so it is NEVER embedded in the public Stremio subtitle token!
       const cleanPath = String(s.url).split("?")[0];
       const downloadUrl = cleanPath.startsWith("http")
         ? cleanPath
         : `https://dl.subdl.com${cleanPath.startsWith("/") ? "" : "/"}${cleanPath}`;
 
-      const releaseName = (s.release_name || s.name || imdbId).replace(/\.(zip|srt)$/i, "").trim();
+      const releaseName = (s.release_name || s.name || imdbId)
+        .replace(/\.(zip|srt)$/i, "")
+        .trim();
       const epTag = season != null && episode != null ? `-s${season}e${episode}` : "";
       const subId = `subdl-${shortHash(cleanPath)}${epTag}`;
 
@@ -270,20 +293,22 @@ export async function fetchSubDlProvider(reqContext, env) {
     }
 
     return candidates;
-  } catch (_) {
+  } catch {
     return [];
   }
 }
 
 /**
  * Zero-dependency ZIP `.srt` extractor using Web `DecompressionStream("deflate-raw")`.
- * Parses the ZIP Central Directory so it handles both single-subtitle ZIPs and full-season packs.
  */
-export async function extractSrtFromZip(arrayBuffer, season = null, episode = null) {
+export async function extractSrtFromZip(
+  arrayBuffer: ArrayBuffer,
+  season: number | null = null,
+  episode: number | null = null
+): Promise<string> {
   const bytes = new Uint8Array(arrayBuffer);
   const view = new DataView(arrayBuffer);
 
-  // Locate End of Central Directory (EOCD) signature `0x06054b50`
   let eocdOffset = -1;
   const minOffset = Math.max(0, bytes.length - 65557);
   for (let i = bytes.length - 22; i >= minOffset; i--) {
@@ -299,7 +324,7 @@ export async function extractSrtFromZip(arrayBuffer, season = null, episode = nu
   const totalEntries = view.getUint16(eocdOffset + 10, true);
   const cdOffset = view.getUint32(eocdOffset + 16, true);
 
-  const entries = [];
+  const entries: ZipEntry[] = [];
   let pos = cdOffset;
   const decoder = new TextDecoder("utf-8");
 
@@ -323,7 +348,6 @@ export async function extractSrtFromZip(arrayBuffer, season = null, episode = nu
     throw new Error("ZIP archive contained no .srt subtitle files.");
   }
 
-  // Pick the matching episode `.srt` if this is a TV season pack
   let chosen = entries[0];
   if (entries.length > 1 && season != null && episode != null) {
     const sPad = String(season).padStart(2, "0");
@@ -350,14 +374,14 @@ export async function extractSrtFromZip(arrayBuffer, season = null, episode = nu
   }
   if (chosen.compressionMethod === 8) {
     const ds = new DecompressionStream("deflate-raw");
-    const stream = new Response(compressedData).body.pipeThrough(ds);
+    const stream = new Response(compressedData).body!.pipeThrough(ds);
     return await new Response(stream).text();
   }
 
   throw new Error(`Unsupported ZIP compression method: ${chosen.compressionMethod}`);
 }
 
-function shortHash(str) {
+function shortHash(str: string): string {
   let h = 2166136261;
   for (let i = 0; i < str.length; i++) {
     h ^= str.charCodeAt(i);
@@ -366,7 +390,11 @@ function shortHash(str) {
   return (h >>> 0).toString(36);
 }
 
-async function fetchWithTimeout(url, headers = {}, timeoutMs = 4000) {
+async function fetchWithTimeout(
+  url: string,
+  headers: Record<string, string> = {},
+  timeoutMs = 4000
+): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
