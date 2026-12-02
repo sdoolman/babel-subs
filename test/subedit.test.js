@@ -68,13 +68,13 @@ describe("SubtitleEdit (libse) Hebrew AutoBreakLine & RTL Punctuation Port", () 
     assert.equal(lines[0].endsWith(" של"), false);
   });
 
-  it("wraps Hebrew lines with Unicode RLM (\\u200F) so Stremio renders punctuation & dashes on the right side", () => {
+  it("wraps Hebrew lines with Unicode RLM+RLE (\\u200F\\u202B...\\u200F\\u202C) so Stremio/ExoPlayer renders RTL punctuation, brackets, and dashes properly", () => {
     const formatted = postProcessHebrewCue("- מה קורה פה?\n- אין לי מושג!", 42);
     const lines = formatted.split("\n");
-    assert.equal(lines[0].startsWith("\u200F- "), true);
-    assert.equal(lines[0].endsWith("?\u200F"), true);
-    assert.equal(lines[1].startsWith("\u200F- "), true);
-    assert.equal(lines[1].endsWith("!\u200F"), true);
+    assert.equal(lines[0].startsWith("\u200F\u202B- "), true);
+    assert.equal(lines[0].endsWith("?\u200F\u202C"), true);
+    assert.equal(lines[1].startsWith("\u200F\u202B- "), true);
+    assert.equal(lines[1].endsWith("!\u200F\u202C"), true);
   });
 });
 

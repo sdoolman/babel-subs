@@ -898,8 +898,11 @@ export function fixHebrewRtlPunctuation(input) {
         line = `- ${line.slice(1).trimStart()}`;
       }
 
-      // Wrap in RLM (\u200F) at both boundaries so leading `- ` and trailing `.?!”` anchor in RTL context
-      return `${RLM}${line}${RLM}`;
+      // Wrap in RLM + RLE ... RLM + PDF (`\u200F\u202B...\u200F\u202C`):
+      // - Leading RLM (\u200F) triggers RTL paragraph direction in Android ExoPlayer's FIRSTSTRONG_LTR heuristic.
+      // - RLE (\u202B) ... PDF (\u202C) (SubtitleEdit's `FixRtlViaUnicodeChars`) sets BiDi embedding level = 1 (RTL)
+      //   so leading `- `, trailing `.?!...`, paired `(...)`/`"..."`, numbers, and embedded English stay in true RTL order.
+      return `${RLM}${RLE}${line}${RLM}${PDF}`;
     })
     .filter(Boolean)
     .join("\n");

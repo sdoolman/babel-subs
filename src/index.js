@@ -23,6 +23,7 @@ import {
   downloadEnglishSrt,
 } from "./sources.js";
 import { adaptSrtToHebrew } from "./translator.js";
+import { fixHebrewRtlPunctuation } from "./subedit.js";
 
 const ADDON_MANIFEST = {
   id: "community.hebrew-ai-subs.v3",
@@ -228,20 +229,12 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
 
 function buildStatusSrt(progressPercent = 0, stepNum = 1, totalSteps = 0) {
   const stepBadge = totalSteps > 1 ? ` • ${stepNum}/${totalSteps}` : "";
-  if (progressPercent > 0 && progressPercent < 100) {
-    return (
-      "1\r\n" +
-      "00:00:00,000 --> 04:00:00,000\r\n" +
-      `\u200F⏳ מתרגם סרט ארוך לעברית (${progressPercent}%${stepBadge})...\u200F\r\n` +
-      "\u200Fהמתן 25 שניות לפני מעבר לשורה הבאה של idk subs.\u200F\r\n"
-    );
-  }
-  return (
-    "1\r\n" +
-    "00:00:00,000 --> 04:00:00,000\r\n" +
-    `\u200F⏳ מתרגם כתוביות לעברית (idk subs${stepBadge})...\u200F\r\n` +
-    "\u200Fהמתן 30 שניות לפני מעבר לשורה הבאה של idk subs.\u200F\r\n"
-  );
+  const rawText =
+    progressPercent > 0 && progressPercent < 100
+      ? `⏳ מתרגם סרט ארוך לעברית (${progressPercent}%${stepBadge})...\nהמתן 25 שניות לפני מעבר לשורה הבאה של idk subs.`
+      : `⏳ מתרגם כתוביות לעברית (idk subs${stepBadge})...\nהמתן 30 שניות לפני מעבר לשורה הבאה של idk subs.`;
+  const rtlText = fixHebrewRtlPunctuation(rawText).replace(/\n/g, "\r\n");
+  return `1\r\n00:00:00,000 --> 04:00:00,000\r\n${rtlText}\r\n`;
 }
 
 /**
