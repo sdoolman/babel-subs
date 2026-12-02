@@ -18,11 +18,11 @@ import type {
 } from "./types.ts";
 
 const ADDON_MANIFEST = {
-  id: "community.hebrew-ai-subs.v3",
-  version: "3.4.1",
-  name: "idk subs AI",
+  id: "community.babel-subs",
+  version: "1.0.0",
+  name: "babel subs",
   description:
-    "AI-adapted Israeli Hebrew subtitles powered by Cloudflare Workers AI (Gemma 4 26B-A4B) & Nikse SubtitleEdit (libse).",
+    "AI-adapted Stremio subtitles powered by Cloudflare Workers AI (Gemma 4) & Nikse SubtitleEdit (libse). Built by @sdoolman.",
   types: ["movie", "series", "anime"],
   catalogs: [],
   resources: ["subtitles"],

@@ -27,7 +27,7 @@ from pathlib import Path
 from nacl import encoding, public
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-REPO_NAME = "idk-subs"
+REPO_NAME = "babel-subs"
 
 FILES_TO_PUBLISH = [
     ".gitignore",
@@ -182,7 +182,7 @@ def push_all_files_atomic(gh_user, gh_token, default_branch="main"):
         f"/repos/{gh_user}/{REPO_NAME}/git/commits",
         gh_token,
         {
-            "message": "feat: add configurable TARGET_LANG multi-language support (default heb)",
+            "message": "feat: rebrand to babel-subs v1.0.0 (multi-language AI subtitle addon)",
             "tree": new_tree["sha"],
             "parents": [latest_commit_sha],
         },
