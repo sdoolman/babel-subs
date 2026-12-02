@@ -26,8 +26,8 @@ import { adaptSrtToHebrew } from "./translator.js";
 
 const ADDON_MANIFEST = {
   id: "community.hebrew-ai-subs.v3",
-  version: "3.4.0",
-  name: "idk subs (Gemma 4 + SubtitleEdit)",
+  version: "3.4.1",
+  name: "idk subs AI",
   description:
     "AI-adapted Israeli Hebrew subtitles powered by Cloudflare Workers AI (Gemma 4 26B-A4B) & Nikse SubtitleEdit (libse).",
   types: ["movie", "series", "anime"],
@@ -202,7 +202,7 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
           id: `heb-ai-${best.fileId}`,
           url: baseSrtUrl,
           lang: "heb",
-          title: `✓ ${best.syncType} — ${best.releaseName}`,
+          title: "✓ Ready",
         },
       ]
     : reqContext.type === "movie"
@@ -211,25 +211,25 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
             id: `heb-ai-${best.fileId}`,
             url: baseSrtUrl,
             lang: "heb",
-            title: `${best.syncType} — ${best.releaseName}`,
+            title: "1. Translate",
           },
           {
             id: `heb-ai-${best.fileId}-reload1`,
             url: `${baseSrtUrl}?reload=1`,
             lang: "heb",
-            title: `↻ Reload 1 (after 30s) — ${best.releaseName}`,
+            title: "2. Reload",
           },
           {
             id: `heb-ai-${best.fileId}-reload2`,
             url: `${baseSrtUrl}?reload=2`,
             lang: "heb",
-            title: `↻ Reload 2 (long movie) — ${best.releaseName}`,
+            title: "3. Reload",
           },
           {
             id: `heb-ai-${best.fileId}-reload3`,
             url: `${baseSrtUrl}?reload=3`,
             lang: "heb",
-            title: `↻ Reload 3 (extra long movie) — ${best.releaseName}`,
+            title: "4. Reload",
           },
         ]
       : [
@@ -237,13 +237,13 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
             id: `heb-ai-${best.fileId}`,
             url: baseSrtUrl,
             lang: "heb",
-            title: `${best.syncType} — ${best.releaseName}`,
+            title: "1. Translate",
           },
           {
             id: `heb-ai-${best.fileId}-reload1`,
             url: `${baseSrtUrl}?reload=1`,
             lang: "heb",
-            title: `↻ Reload (after 30s) — ${best.releaseName}`,
+            title: "2. Reload",
           },
         ];
 
@@ -260,14 +260,14 @@ function buildStatusSrt(progressPercent = 0) {
       "1\r\n" +
       "00:00:00,000 --> 04:00:00,000\r\n" +
       `\u200F⏳ מתרגם סרט ארוך לעברית (${progressPercent}%)...\u200F\r\n` +
-      "\u200Fהמתן עוד 25 שניות, ואז עבור לכתובית הבאה.\u200F\r\n"
+      "\u200Fהמתן עוד 25 שניות ובחר שורה אחרת של idk subs.\u200F\r\n"
     );
   }
   return (
     "1\r\n" +
     "00:00:00,000 --> 04:00:00,000\r\n" +
-    "\u200F⏳ מתרגם כתוביות לעברית (idk-subs)...\u200F\r\n" +
-    "\u200Fהמתן 30 שניות, ואז עבור לכתובית הבאה (Reload).\u200F\r\n"
+    "\u200F⏳ מתרגם כתוביות לעברית (idk subs)...\u200F\r\n" +
+    "\u200Fהמתן 30 שניות ובחר שורה אחרת של idk subs.\u200F\r\n"
   );
 }
 
