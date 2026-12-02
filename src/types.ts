@@ -10,6 +10,7 @@ export interface Env {
   AI: WorkersAIBinding;
   SUBS_KV?: KVNamespace;
   AI_MODEL?: string;
+  TARGET_LANG?: string;
   BATCH_SIZE?: string;
   MAX_CONCURRENT_BATCHES?: string;
   SINGLE_LINE_MAX_LENGTH?: string;
@@ -126,6 +127,7 @@ export interface CleanedCue {
 
 export interface AdaptOptions {
   model?: string;
+  targetLang?: string;
   batchSize?: number | string;
   maxConcurrency?: number | string;
   singleLineMaxLength?: number | string;

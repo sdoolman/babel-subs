@@ -37,6 +37,7 @@ FILES_TO_PUBLISH = [
     "wrangler.toml",
     "README.md",
     "src/types.ts",
+    "src/languages.ts",
     "src/index.ts",
     "src/subedit.ts",
     "src/sources.ts",
@@ -181,7 +182,7 @@ def push_all_files_atomic(gh_user, gh_token, default_branch="main"):
         f"/repos/{gh_user}/{REPO_NAME}/git/commits",
         gh_token,
         {
-            "message": "refactor: migrate to strict TypeScript with CI typecheck & deploy",
+            "message": "feat: add configurable TARGET_LANG multi-language support (default heb)",
             "tree": new_tree["sha"],
             "parents": [latest_commit_sha],
         },

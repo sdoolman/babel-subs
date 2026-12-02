@@ -8,15 +8,19 @@ import {
   cleanCueForTranslation,
   postProcessHebrewCue,
 } from "./subedit.ts";
+import { getLanguageProfile } from "./languages.ts";
 import type { AdaptOptions, AdaptResult, CleanedCue, Env } from "./types.ts";
 
 const DEFAULT_MODEL = "@cf/google/gemma-4-26b-a4b-it";
 
-const SYSTEM_PROMPT = `Translate numbered English subtitle lines into natural spoken Israeli Hebrew.
+function buildSystemPrompt(targetLang?: string): string {
+  const profile = getLanguageProfile(targetLang);
+  return `Translate numbered English subtitle lines into ${profile.promptName}.
 Rules:
-1. Output ONLY: [ID] Hebrew text (keep exact IDs, 1 line per ID).
-2. Infer speaker/listener gender from scene context; use idiomatic Hebrew.
+1. Output ONLY: [ID] translated text (keep exact IDs, 1 line per ID).
+2. Infer speaker/listener gender and tone from scene context; use idiomatic spoken phrasing.
 3. If input has " // " (2 speakers), output "- speaker1 // - speaker2".`;
+}
 
 function hasTranslatableWords(text: string): boolean {
   return /[A-Za-z]/.test(text);
@@ -78,6 +82,8 @@ export async function adaptSrtToHebrew(
   options: AdaptOptions = {}
 ): Promise<AdaptResult> {
   const model = options.model || env?.AI_MODEL || DEFAULT_MODEL;
+  const targetLang = options.targetLang || env?.TARGET_LANG || "heb";
+  const systemPrompt = buildSystemPrompt(targetLang);
   const preferredBatchSize = parseInt(String(options.batchSize || env?.BATCH_SIZE || "35"), 10);
   const maxConcurrency = parseInt(
     String(options.maxConcurrency || env?.MAX_CONCURRENT_BATCHES || "35"),
@@ -161,7 +167,7 @@ export async function adaptSrtToHebrew(
       const currentIdx = nextBatchIdx++;
       const batch = batchesThisPass[currentIdx];
       try {
-        const batchTranslations = await translateBatchWithGemma(batch, env, model);
+        const batchTranslations = await translateBatchWithGemma(batch, env, model, systemPrompt);
         for (const [id, heb] of batchTranslations.entries()) {
           translatedMap.set(id, heb);
         }
@@ -255,7 +261,8 @@ interface WorkersAiResponseShape {
 async function translateBatchWithGemma(
   batch: CleanedCue[],
   env: Partial<Env>,
-  model: string
+  model: string,
+  systemPrompt: string
 ): Promise<Map<number, string>> {
   if (!env || !env.AI) {
     throw new Error("Cloudflare Workers AI binding (env.AI) is not configured.");
@@ -271,7 +278,7 @@ async function translateBatchWithGemma(
 
   const aiPayload: Record<string, unknown> = {
     messages: [
-      { role: "system", content: SYSTEM_PROMPT },
+      { role: "system", content: systemPrompt },
       { role: "user", content: userPrompt },
     ],
     temperature: 0.2,

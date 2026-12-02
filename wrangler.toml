@@ -16,6 +16,7 @@ id = "caff81b62bd04debb6814ba189735282"
 
 [vars]
 AI_MODEL = "@cf/google/gemma-4-26b-a4b-it"
+TARGET_LANG = "heb"
 BATCH_SIZE = "35"
 MAX_CONCURRENT_BATCHES = "35"
 SINGLE_LINE_MAX_LENGTH = "42"

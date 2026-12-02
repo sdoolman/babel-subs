@@ -795,7 +795,7 @@ export function fixHebrewRtlPunctuation(input: string): string {
       let line = rawLine.trim();
       if (!line) return "";
 
-      if (!/[\u0590-\u05FF]/.test(line)) {
+      if (!/[\u0590-\u06FF\u0750-\u077F]/.test(line)) {
         return line;
       }
 

@@ -9,6 +9,7 @@ import {
 } from "./sources.ts";
 import { adaptSrtToHebrew } from "./translator.ts";
 import { fixHebrewRtlPunctuation } from "./subedit.ts";
+import { getLanguageProfile } from "./languages.ts";
 import type {
   AdaptResult,
   Env,
@@ -187,6 +188,7 @@ async function handleSubtitlesQuery(
     episode: reqContext.episode,
   });
 
+  const langProfile = getLanguageProfile(env?.TARGET_LANG);
   const isCached = Boolean(await getCachedHebrewSrt(url.origin, best.fileId, env));
   const baseSrtUrl = `${url.origin}/ai-sub/${token}.srt`;
 
@@ -194,19 +196,22 @@ async function handleSubtitlesQuery(
   const subtitles = isCached
     ? [
         {
-          id: `heb-ai-${best.fileId}`,
+          id: `${langProfile.code}-ai-${best.fileId}`,
           url: baseSrtUrl,
-          lang: "heb",
+          lang: langProfile.code,
           title: "✓ Ready",
         },
       ]
     : Array.from({ length: totalSteps }, (_, idx) => ({
-        id: idx === 0 ? `heb-ai-${best.fileId}` : `heb-ai-${best.fileId}-r${idx}`,
+        id:
+          idx === 0
+            ? `${langProfile.code}-ai-${best.fileId}`
+            : `${langProfile.code}-ai-${best.fileId}-r${idx}`,
         url:
           idx === 0
             ? `${baseSrtUrl}?s=1&t=${totalSteps}`
             : `${baseSrtUrl}?reload=${idx}&s=${idx + 1}&t=${totalSteps}`,
-        lang: "heb",
+        lang: langProfile.code,
         title:
           idx === 0 ? `Translate (1/${totalSteps})` : `Reload (${idx + 1}/${totalSteps})`,
       }));
@@ -214,14 +219,20 @@ async function handleSubtitlesQuery(
   return jsonResponse({ subtitles }, 200, { "Cache-Control": "public, max-age=60" });
 }
 
-function buildStatusSrt(progressPercent = 0, stepNum = 1, totalSteps = 0): string {
+function buildStatusSrt(
+  targetLang: string | undefined,
+  progressPercent = 0,
+  stepNum = 1,
+  totalSteps = 0
+): string {
+  const profile = getLanguageProfile(targetLang);
   const stepBadge = totalSteps > 1 ? ` • ${stepNum}/${totalSteps}` : "";
-  const rawText =
-    progressPercent > 0 && progressPercent < 100
-      ? `⏳ מתרגם סרט ארוך לעברית (${progressPercent}%${stepBadge})...\nהמתן 25 שניות לפני מעבר לשורה הבאה של idk subs.`
-      : `⏳ מתרגם כתוביות לעברית (idk subs${stepBadge})...\nהמתן 30 שניות לפני מעבר לשורה הבאה של idk subs.`;
-  const rtlText = fixHebrewRtlPunctuation(rawText).replace(/\n/g, "\r\n");
-  return `1\r\n00:00:00,000 --> 04:00:00,000\r\n${rtlText}\r\n`;
+  const rawText = profile.buildStatusText(progressPercent, stepBadge);
+  const formatted = (profile.isRtl ? fixHebrewRtlPunctuation(rawText) : rawText).replace(
+    /\n/g,
+    "\r\n"
+  );
+  return `1\r\n00:00:00,000 --> 04:00:00,000\r\n${formatted}\r\n`;
 }
 
 async function handleSrtDownload(
@@ -251,11 +262,12 @@ async function handleSrtDownload(
       });
     }
 
+    const { partialKeyId } = getSrtCacheKeys(sourceInfo.fileId, env);
     let partialProgress = 0;
     let existingTranslations: Record<string, string> | null = null;
     if (env?.SUBS_KV) {
       try {
-        const rawPartial = await env.SUBS_KV.get(`partial:v3:${sourceInfo.fileId}`);
+        const rawPartial = await env.SUBS_KV.get(partialKeyId);
         if (rawPartial) {
           const parsed = JSON.parse(rawPartial) as {
             progressPercent?: number;
@@ -301,7 +313,7 @@ async function handleSrtDownload(
       }
     }
 
-    return new Response(buildStatusSrt(partialProgress, stepNum, totalSteps), {
+    return new Response(buildStatusSrt(env?.TARGET_LANG, partialProgress, stepNum, totalSteps), {
       status: 200,
       headers: {
         ...CORS_HEADERS,
@@ -330,12 +342,22 @@ async function handleSrtDownload(
   }
 }
 
+function getSrtCacheKeys(fileId: string, env: Env): { cacheKeyId: string; partialKeyId: string } {
+  const lang = getLanguageProfile(env?.TARGET_LANG).code;
+  // Preserve existing `srt:v3:<fileId>` keys for default Hebrew (`heb`) so cached KV entries stay warm
+  const suffix = lang === "heb" ? fileId : `${lang}:${fileId}`;
+  return {
+    cacheKeyId: `srt:v3:${suffix}`,
+    partialKeyId: `partial:v3:${suffix}`,
+  };
+}
+
 async function getCachedHebrewSrt(
   origin: string,
   fileId: string,
   env: Env
 ): Promise<string | null> {
-  const cacheKeyId = `srt:v3:${fileId}`;
+  const { cacheKeyId } = getSrtCacheKeys(fileId, env);
 
   if (memorySrtCache.has(cacheKeyId)) {
     return memorySrtCache.get(cacheKeyId) || null;
@@ -380,8 +402,7 @@ function startBackgroundTranslation(
   ctx: ExecutionContext,
   existingTranslations: Record<string, string> | null = null
 ): Promise<AdaptResult> {
-  const cacheKeyId = `srt:v3:${sourceInfo.fileId}`;
-  const partialKeyId = `partial:v3:${sourceInfo.fileId}`;
+  const { cacheKeyId, partialKeyId } = getSrtCacheKeys(sourceInfo.fileId, env);
   if (inFlightTranslations.has(cacheKeyId)) {
     return inFlightTranslations.get(cacheKeyId)!;
   }
