@@ -2,7 +2,7 @@
 
 **A self-hosted, zero-maintenance Stremio addon for AI-adapted subtitles—inspired by the *Babel Fish* and running 100% free on your own Cloudflare Worker.**
 
-Created and maintained by **[Stav Doolman (`@sdoolman`)](https://github.com/sdoolman)** in strict TypeScript, with first-class **Hebrew / RTL** support and configurable **`TARGET_LANG`** for any language.
+Created and maintained by **[@sdoolman](https://github.com/sdoolman)** in strict TypeScript, with first-class **Hebrew / RTL** support and configurable **`TARGET_LANG`** for any language.
 
 ---
 
@@ -131,7 +131,7 @@ npm test
 
 ## Author & Credits 👏
 
-- **Author & Maintainer:** **[Stav Doolman (`@sdoolman`)](https://github.com/sdoolman)**
+- **Author & Maintainer:** **[@sdoolman](https://github.com/sdoolman)**
 - **Original Idea Inspiration:** Huge thanks to **[`idk617866`](https://stremio-addons.net/users/idk617866)**, creator of the original **`idk subs`** (`best-free-hebrew-ai-subs-v2`) addon, whose idea of on-the-fly AI Hebrew subtitles for Stremio sparked this project!
 - **[Nikolaj Lynge Olsson (`niksedk`)](https://github.com/SubtitleEdit/subtitleedit)** and the **SubtitleEdit** contributors for the battle-tested `libse` HI-stripping, `AutoBreakLine`, and `FixRtlViaUnicodeChars` algorithms ported into [`src/subedit.ts`](src/subedit.ts).
 - **OpenSubtitles**, **SubDL**, and the **Stremio** team for the open subtitle ecosystem and addon protocol.
@@ -140,4 +140,4 @@ npm test
 
 ## License
 
-Licensed under the [MIT License](LICENSE) — Copyright (c) Stav Doolman.
+Licensed under the [MIT License](LICENSE) — Copyright (c) @sdoolman.

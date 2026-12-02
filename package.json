@@ -1,7 +1,7 @@
 {
   "name": "babel-subs",
   "version": "1.0.0",
-  "author": "Stav Doolman (@sdoolman)",
+  "author": "@sdoolman",
   "description": "Babel Subs — Zero-maintenance TypeScript Cloudflare Worker Stremio addon for AI-adapted subtitles powered by Gemma 4 & SubtitleEdit (libse)",
   "private": true,
   "type": "module",
