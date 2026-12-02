@@ -1,7 +1,7 @@
 {
   "name": "idk-subs",
-  "version": "3.0.0",
-  "description": "Zero-maintenance Cloudflare Worker Stremio addon for AI-adapted Hebrew subtitles powered by Gemma 3 12B & SubtitleEdit (libse)",
+  "version": "3.4.1",
+  "description": "Zero-maintenance Cloudflare Worker Stremio addon for AI-adapted Hebrew subtitles powered by Gemma 4 & SubtitleEdit (libse)",
   "private": true,
   "type": "module",
   "scripts": {
