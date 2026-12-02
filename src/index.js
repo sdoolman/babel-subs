@@ -227,19 +227,29 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
   );
 }
 
-const TRANSLATING_STATUS_SRT =
-  "1\r\n" +
-  "00:00:00,000 --> 04:00:00,000\r\n" +
-  "\u200F⏳ מתרגם כתוביות לעברית (idk-subs)...\u200F\r\n" +
-  "\u200Fהמתן 30 שניות, ואז בחר בכתובית השנייה (Reload).\u200F\r\n";
+function buildStatusSrt(progressPercent = 0) {
+  if (progressPercent > 0 && progressPercent < 100) {
+    return (
+      "1\r\n" +
+      "00:00:00,000 --> 04:00:00,000\r\n" +
+      `\u200F⏳ מתרגם כתוביות לעברית (${progressPercent}%)...\u200F\r\n` +
+      "\u200Fסרט ארוך — המתן עוד 25 שניות ובחר שוב בכתובית.\u200F\r\n"
+    );
+  }
+  return (
+    "1\r\n" +
+    "00:00:00,000 --> 04:00:00,000\r\n" +
+    "\u200F⏳ מתרגם כתוביות לעברית (idk-subs)...\u200F\r\n" +
+    "\u200Fהמתן 30 שניות, ואז בחר בכתובית השנייה (Reload).\u200F\r\n"
+  );
+}
 
 /**
  * Handle `/ai-sub/:token.srt`
  * Triggered ONLY when the user selects one of our subtitle tracks in Stremio!
  * - Cache hit (Memory / KV / Edge): returns complete `.srt` immediately (< 0.2s, zero player stall).
- * - Cache miss: immediately kicks off background translation via `ctx.waitUntil(...)` and returns
- *   a non-cacheable (`no-store`) Hebrew status `.srt` in ~0.1s so Stremio's video player never freezes
- *   or restarts while waiting. Re-selecting the track ~30s later loads the cached full subtitle.
+ * - Cache miss: immediately kicks off (or resumes from KV checkpoint) background translation via
+ *   `ctx.waitUntil(...)` and returns a non-cacheable (`no-store`) Hebrew status `.srt` in ~0.2s.
  */
 async function handleSrtDownload(url, token, env, ctx) {
   const sourceInfo = decodeSubtitleToken(token);
@@ -264,10 +274,24 @@ async function handleSrtDownload(url, token, env, ctx) {
       });
     }
 
-    // 2. Cache miss: start background translation immediately (coalesced by fileId) & return instant status SRT
-    startBackgroundTranslation(url.origin, sourceInfo, env, ctx);
+    // 2. Check if there is a partial checkpoint in KV (for huge 2,000+ cue movies)
+    let partialProgress = 0;
+    let existingTranslations = null;
+    if (env?.SUBS_KV) {
+      try {
+        const rawPartial = await env.SUBS_KV.get(`partial:v3:${sourceInfo.fileId}`);
+        if (rawPartial) {
+          const parsed = JSON.parse(rawPartial);
+          partialProgress = parsed.progressPercent || 0;
+          existingTranslations = parsed.translations || null;
+        }
+      } catch (_) {}
+    }
 
-    return new Response(TRANSLATING_STATUS_SRT, {
+    // 3. Start or resume background translation immediately (coalesced by fileId) & return instant status SRT
+    startBackgroundTranslation(url.origin, sourceInfo, env, ctx, existingTranslations);
+
+    return new Response(buildStatusSrt(partialProgress), {
       status: 200,
       headers: {
         ...CORS_HEADERS,
@@ -337,11 +361,12 @@ async function getCachedHebrewSrt(origin, fileId, env) {
 }
 
 /**
- * Starts a coalesced background translation via `ctx.waitUntil(...)` with a 25s budget
- * so it completes and persists to KV + Edge Cache cleanly inside Cloudflare's 30s post-response limit.
+ * Starts (or resumes from a KV checkpoint) a coalesced background translation via `ctx.waitUntil(...)`
+ * with a hard 23s `Promise.race` budget so it ALWAYS finishes saving to KV before Cloudflare's 30s limit.
  */
-function startBackgroundTranslation(origin, sourceInfo, env, ctx) {
+function startBackgroundTranslation(origin, sourceInfo, env, ctx, existingTranslations = null) {
   const cacheKeyId = `srt:v3:${sourceInfo.fileId}`;
+  const partialKeyId = `partial:v3:${sourceInfo.fileId}`;
   if (inFlightTranslations.has(cacheKeyId)) {
     return inFlightTranslations.get(cacheKeyId);
   }
@@ -353,11 +378,11 @@ function startBackgroundTranslation(origin, sourceInfo, env, ctx) {
     try {
       const rawEnglishSrt = await downloadEnglishSrt(sourceInfo, env);
       const result = await adaptSrtToHebrew(rawEnglishSrt, env, {
-        isBackgroundFullPass: false,
-        timeBudgetMs: 25000,
+        timeBudgetMs: 23000,
+        existingTranslations,
       });
 
-      if (result.translatedCuesCount > 0) {
+      if (result.isComplete && result.srt) {
         if (memorySrtCache.size > 50) {
           const oldestKey = memorySrtCache.keys().next().value;
           memorySrtCache.delete(oldestKey);
@@ -370,6 +395,7 @@ function startBackgroundTranslation(origin, sourceInfo, env, ctx) {
                 expirationTtl: 60 * 60 * 24 * 90, // 90 days
               })
             : Promise.resolve(),
+          env?.SUBS_KV ? env.SUBS_KV.delete(partialKeyId) : Promise.resolve(),
           edgeCache
             ? edgeCache.put(
                 edgeCacheUrl,
@@ -382,6 +408,16 @@ function startBackgroundTranslation(origin, sourceInfo, env, ctx) {
               )
             : Promise.resolve(),
         ]);
+      } else if (env?.SUBS_KV && result.uniqueTranslatedCount > 0) {
+        // Massive 2,000+ cue movie: save checkpoint so the next pass resumes without redoing completed cues!
+        await env.SUBS_KV.put(
+          partialKeyId,
+          JSON.stringify({
+            progressPercent: result.progressPercent,
+            translations: result.translatedMapObject,
+          }),
+          { expirationTtl: 3600 }
+        );
       }
 
       return result;

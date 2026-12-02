@@ -154,23 +154,39 @@ export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
     throw new Error("All cues were empty after SubtitleEdit HI/SDH cleanup.");
   }
 
-  // 3. Partition unique translatable cues into content-adaptive scene batches
-  const batches = partitionIntoSceneBatches(uniqueCuesToTranslate, preferredBatchSize, 35);
-
-  // 4. Execute all batches in a single parallel wave (`Promise.all`)
-  const timeBudgetMs = options.timeBudgetMs || 26000;
-  const startTimeMs = Date.now();
+  // 3. Seed `translatedMap` from passthrough + any saved KV checkpoint (`existingTranslations`)
   const translatedMap = new Map(passthroughMap);
+  if (options.existingTranslations && typeof options.existingTranslations === "object") {
+    for (const [k, v] of Object.entries(options.existingTranslations)) {
+      if (v) translatedMap.set(Number(k), v);
+    }
+  }
+
+  // Only translate cues that haven't been translated in a prior checkpoint pass
+  const pendingCues = uniqueCuesToTranslate.filter((c) => !translatedMap.has(c.id));
+
+  // Keep batches small (25-32 cues) so each Gemma 4 batch finishes in ~12-16s (never exceeding
+  // Cloudflare's 30s post-response `waitUntil` window). Cap at 32 batches per pass (< 50 subrequests).
+  const batchCap = Math.min(32, Math.max(20, preferredBatchSize));
+  const allPendingBatches = partitionIntoSceneBatches(pendingCues, batchCap, 999);
+  const batchesThisPass = allPendingBatches.slice(0, 32);
+
+  // 4. Execute batches with a HARD `Promise.race` deadline (`timeBudgetMs`, default 24000ms)
+  // so we ALWAYS stop waiting with ~6s to spare and persist progress/final SRT to KV before
+  // Cloudflare terminates `ctx.waitUntil` at 30s!
+  const timeBudgetMs = options.timeBudgetMs || 24000;
+  const startTimeMs = Date.now();
   let nextBatchIdx = 0;
   let completedBatches = 0;
+  let deadlineReached = false;
 
   async function worker() {
-    while (nextBatchIdx < batches.length) {
-      if (!options.isBackgroundFullPass && Date.now() - startTimeMs > timeBudgetMs && completedBatches > 0) {
+    while (nextBatchIdx < batchesThisPass.length && !deadlineReached) {
+      if (Date.now() - startTimeMs > timeBudgetMs) {
         break;
       }
       const currentIdx = nextBatchIdx++;
-      const batch = batches[currentIdx];
+      const batch = batchesThisPass[currentIdx];
       try {
         const batchTranslations = await translateBatchWithGemma(batch, env, model);
         for (const [id, heb] of batchTranslations.entries()) {
@@ -178,17 +194,34 @@ export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
         }
         completedBatches++;
       } catch (err) {
-        if (completedBatches === 0 && currentIdx === 0) {
+        if (completedBatches === 0 && currentIdx === 0 && translatedMap.size === passthroughMap.size) {
           throw err;
         }
       }
     }
   }
 
-  const workerCount = Math.min(maxConcurrency, Math.max(1, batches.length));
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  const workerCount = Math.min(Math.min(maxConcurrency, 18), Math.max(1, batchesThisPass.length));
+  if (batchesThisPass.length > 0) {
+    await Promise.race([
+      Promise.all(Array.from({ length: workerCount }, () => worker())),
+      new Promise((resolve) =>
+        setTimeout(() => {
+          deadlineReached = true;
+          resolve();
+        }, timeBudgetMs)
+      ),
+    ]);
+  }
 
-  const isComplete = completedBatches >= batches.length;
+  const translatedUniqueCount = uniqueCuesToTranslate.filter((c) => translatedMap.has(c.id)).length;
+  const progressPercent =
+    uniqueCuesToTranslate.length > 0
+      ? Math.round((translatedUniqueCount / uniqueCuesToTranslate.length) * 100)
+      : 100;
+  const isComplete =
+    allPendingBatches.length <= batchesThisPass.length &&
+    (completedBatches >= batchesThisPass.length || progressPercent >= 96);
 
   // 5. Post-process every Hebrew cue with SubtitleEdit `AutoBreakLine` + RLM BiDi fixing
   const finalCues = [];
@@ -218,17 +251,20 @@ export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
     });
   }
 
-  if (finalCues.length === 0) {
-    throw new Error("AI translation produced no valid Hebrew cues.");
+  const translatedMapObject = {};
+  for (const [id, heb] of translatedMap.entries()) {
+    translatedMapObject[id] = heb;
   }
 
   return {
-    srt: serializeSrt(finalCues),
+    srt: finalCues.length > 0 ? serializeSrt(finalCues) : "",
     isComplete,
+    progressPercent,
+    translatedMapObject,
     translatedCuesCount: finalCues.length,
     totalCuesCount: cleanedCues.length,
-    uniqueTranslatedCount: uniqueCuesToTranslate.length,
-    batchesCount: batches.length,
+    uniqueTranslatedCount: translatedUniqueCount,
+    batchesCount: batchesThisPass.length,
   };
 }
 
