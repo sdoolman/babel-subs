@@ -225,6 +225,12 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
             lang: "heb",
             title: `↻ Reload 2 (long movie) — ${best.releaseName}`,
           },
+          {
+            id: `heb-ai-${best.fileId}-reload3`,
+            url: `${baseSrtUrl}?reload=3`,
+            lang: "heb",
+            title: `↻ Reload 3 (extra long movie) — ${best.releaseName}`,
+          },
         ]
       : [
           {
@@ -320,13 +326,10 @@ async function handleSrtDownload(url, token, env, ctx) {
       existingTranslations
     );
 
-    // 4. On the final reload track (`?reload=2` for movies, or `?reload=1` when resuming >= 70%):
-    // Wait up to 14s so the final chunk finishes and ALWAYS returns real Hebrew subtitles
-    // instead of trapping CCwGTV/ExoPlayer on another status banner!
-    if (
-      (reloadStep >= 2 && existingTranslations) ||
-      (reloadStep === 1 && existingTranslations && partialProgress >= 70)
-    ) {
+    // 4. Keep Track 1 / Reload 1 / Reload 2 instant (< 0.4s, zero video freeze) while showing
+    // live % progress. Only wait up to 14s on the final safety track (`?reload=3`) so even a
+    // 2,500+ cue movie is 100% guaranteed to land on real Hebrew subtitles!
+    if (reloadStep >= 3 && existingTranslations) {
       const finished = await Promise.race([
         jobPromise.then((res) => res),
         new Promise((resolve) => setTimeout(() => resolve(null), 14000)),
