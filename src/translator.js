@@ -219,9 +219,15 @@ export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
     uniqueCuesToTranslate.length > 0
       ? Math.round((translatedUniqueCount / uniqueCuesToTranslate.length) * 100)
       : 100;
+  // Mark complete if every remaining batch in the movie was processed (not cut off by the 23s deadline),
+  // OR if >= 92% of unique cues are translated. This prevents a single transient AI batch blip from
+  // trapping a movie in partial state forever!
+  const allBatchesAttempted =
+    !deadlineReached && allPendingBatches.length <= batchesThisPass.length;
   const isComplete =
-    allPendingBatches.length <= batchesThisPass.length &&
-    (completedBatches >= batchesThisPass.length || progressPercent >= 96);
+    (allBatchesAttempted && translatedUniqueCount > 0) ||
+    (allPendingBatches.length <= batchesThisPass.length &&
+      (completedBatches >= batchesThisPass.length || progressPercent >= 92));
 
   // 5. Post-process every Hebrew cue with SubtitleEdit `AutoBreakLine` + RLM BiDi fixing
   const finalCues = [];

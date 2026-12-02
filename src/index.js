@@ -205,20 +205,41 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
           title: `✓ ${best.syncType} — ${best.releaseName}`,
         },
       ]
-    : [
-        {
-          id: `heb-ai-${best.fileId}`,
-          url: baseSrtUrl,
-          lang: "heb",
-          title: `${best.syncType} — ${best.releaseName}`,
-        },
-        {
-          id: `heb-ai-${best.fileId}-reload`,
-          url: `${baseSrtUrl}?reload=1`,
-          lang: "heb",
-          title: `↻ Reload (after 30s) — ${best.releaseName}`,
-        },
-      ];
+    : reqContext.type === "movie"
+      ? [
+          {
+            id: `heb-ai-${best.fileId}`,
+            url: baseSrtUrl,
+            lang: "heb",
+            title: `${best.syncType} — ${best.releaseName}`,
+          },
+          {
+            id: `heb-ai-${best.fileId}-reload1`,
+            url: `${baseSrtUrl}?reload=1`,
+            lang: "heb",
+            title: `↻ Reload 1 (after 30s) — ${best.releaseName}`,
+          },
+          {
+            id: `heb-ai-${best.fileId}-reload2`,
+            url: `${baseSrtUrl}?reload=2`,
+            lang: "heb",
+            title: `↻ Reload 2 (long movie) — ${best.releaseName}`,
+          },
+        ]
+      : [
+          {
+            id: `heb-ai-${best.fileId}`,
+            url: baseSrtUrl,
+            lang: "heb",
+            title: `${best.syncType} — ${best.releaseName}`,
+          },
+          {
+            id: `heb-ai-${best.fileId}-reload1`,
+            url: `${baseSrtUrl}?reload=1`,
+            lang: "heb",
+            title: `↻ Reload (after 30s) — ${best.releaseName}`,
+          },
+        ];
 
   return jsonResponse(
     { subtitles },
@@ -232,15 +253,15 @@ function buildStatusSrt(progressPercent = 0) {
     return (
       "1\r\n" +
       "00:00:00,000 --> 04:00:00,000\r\n" +
-      `\u200F⏳ מתרגם כתוביות לעברית (${progressPercent}%)...\u200F\r\n` +
-      "\u200Fסרט ארוך — המתן עוד 25 שניות ובחר שוב בכתובית.\u200F\r\n"
+      `\u200F⏳ מתרגם סרט ארוך לעברית (${progressPercent}%)...\u200F\r\n` +
+      "\u200Fהמתן עוד 25 שניות, ואז עבור לכתובית הבאה.\u200F\r\n"
     );
   }
   return (
     "1\r\n" +
     "00:00:00,000 --> 04:00:00,000\r\n" +
     "\u200F⏳ מתרגם כתוביות לעברית (idk-subs)...\u200F\r\n" +
-    "\u200Fהמתן 30 שניות, ואז בחר בכתובית השנייה (Reload).\u200F\r\n"
+    "\u200Fהמתן 30 שניות, ואז עבור לכתובית הבאה (Reload).\u200F\r\n"
   );
 }
 
@@ -288,7 +309,7 @@ async function handleSrtDownload(url, token, env, ctx) {
       } catch (_) {}
     }
 
-    const isReloadClick = url.searchParams.get("reload") === "1";
+    const reloadStep = parseInt(url.searchParams.get("reload") || "0", 10);
 
     // 3. Start or resume background translation immediately (coalesced by fileId)
     const jobPromise = startBackgroundTranslation(
@@ -299,10 +320,13 @@ async function handleSrtDownload(url, token, env, ctx) {
       existingTranslations
     );
 
-    // 4. On Track 2 (`?reload=1`) when resuming a partial checkpoint on a long movie:
-    // Wait up to 14s for the final chunk to finish so CCwGTV/ExoPlayer NEVER gets trapped
-    // on a second "Translating..." screen (ExoPlayer caches both Track 1 & Track 2 URLs!).
-    if (isReloadClick && existingTranslations) {
+    // 4. On the final reload track (`?reload=2` for movies, or `?reload=1` when resuming >= 70%):
+    // Wait up to 14s so the final chunk finishes and ALWAYS returns real Hebrew subtitles
+    // instead of trapping CCwGTV/ExoPlayer on another status banner!
+    if (
+      (reloadStep >= 2 && existingTranslations) ||
+      (reloadStep === 1 && existingTranslations && partialProgress >= 70)
+    ) {
       const finished = await Promise.race([
         jobPromise.then((res) => res),
         new Promise((resolve) => setTimeout(() => resolve(null), 14000)),
