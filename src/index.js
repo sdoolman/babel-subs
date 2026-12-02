@@ -196,6 +196,7 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
   const isCached = Boolean(await getCachedHebrewSrt(url.origin, best.fileId, env));
   const baseSrtUrl = `${url.origin}/ai-sub/${token}.srt`;
 
+  const totalSteps = reqContext.type === "movie" ? 6 : 3;
   const subtitles = isCached
     ? [
         {
@@ -205,47 +206,18 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
           title: "✓ Ready",
         },
       ]
-    : reqContext.type === "movie"
-      ? [
-          {
-            id: `heb-ai-${best.fileId}`,
-            url: baseSrtUrl,
-            lang: "heb",
-            title: "1. Translate",
-          },
-          {
-            id: `heb-ai-${best.fileId}-reload1`,
-            url: `${baseSrtUrl}?reload=1`,
-            lang: "heb",
-            title: "2. Reload",
-          },
-          {
-            id: `heb-ai-${best.fileId}-reload2`,
-            url: `${baseSrtUrl}?reload=2`,
-            lang: "heb",
-            title: "3. Reload",
-          },
-          {
-            id: `heb-ai-${best.fileId}-reload3`,
-            url: `${baseSrtUrl}?reload=3`,
-            lang: "heb",
-            title: "4. Reload",
-          },
-        ]
-      : [
-          {
-            id: `heb-ai-${best.fileId}`,
-            url: baseSrtUrl,
-            lang: "heb",
-            title: "1. Translate",
-          },
-          {
-            id: `heb-ai-${best.fileId}-reload1`,
-            url: `${baseSrtUrl}?reload=1`,
-            lang: "heb",
-            title: "2. Reload",
-          },
-        ];
+    : Array.from({ length: totalSteps }, (_, idx) => ({
+        id: idx === 0 ? `heb-ai-${best.fileId}` : `heb-ai-${best.fileId}-r${idx}`,
+        url:
+          idx === 0
+            ? `${baseSrtUrl}?s=1&t=${totalSteps}`
+            : `${baseSrtUrl}?reload=${idx}&s=${idx + 1}&t=${totalSteps}`,
+        lang: "heb",
+        title:
+          idx === 0
+            ? `Translate (1/${totalSteps})`
+            : `Reload (${idx + 1}/${totalSteps})`,
+      }));
 
   return jsonResponse(
     { subtitles },
@@ -254,20 +226,21 @@ async function handleSubtitlesQuery(url, type, rawId, rawExtra, env, ctx) {
   );
 }
 
-function buildStatusSrt(progressPercent = 0) {
+function buildStatusSrt(progressPercent = 0, stepNum = 1, totalSteps = 0) {
+  const stepBadge = totalSteps > 1 ? ` • ${stepNum}/${totalSteps}` : "";
   if (progressPercent > 0 && progressPercent < 100) {
     return (
       "1\r\n" +
       "00:00:00,000 --> 04:00:00,000\r\n" +
-      `\u200F⏳ מתרגם סרט ארוך לעברית (${progressPercent}%)...\u200F\r\n` +
-      "\u200Fהמתן עוד 25 שניות ובחר שורה אחרת של idk subs.\u200F\r\n"
+      `\u200F⏳ מתרגם סרט ארוך לעברית (${progressPercent}%${stepBadge})...\u200F\r\n` +
+      "\u200Fהמתן 25 שניות לפני מעבר לשורה הבאה של idk subs.\u200F\r\n"
     );
   }
   return (
     "1\r\n" +
     "00:00:00,000 --> 04:00:00,000\r\n" +
-    "\u200F⏳ מתרגם כתוביות לעברית (idk subs)...\u200F\r\n" +
-    "\u200Fהמתן 30 שניות ובחר שורה אחרת של idk subs.\u200F\r\n"
+    `\u200F⏳ מתרגם כתוביות לעברית (idk subs${stepBadge})...\u200F\r\n` +
+    "\u200Fהמתן 30 שניות לפני מעבר לשורה הבאה של idk subs.\u200F\r\n"
   );
 }
 
@@ -316,6 +289,9 @@ async function handleSrtDownload(url, token, env, ctx) {
     }
 
     const reloadStep = parseInt(url.searchParams.get("reload") || "0", 10);
+    const stepNum = parseInt(url.searchParams.get("s") || String(reloadStep + 1), 10);
+    const totalSteps = parseInt(url.searchParams.get("t") || "0", 10);
+    const isFinalStep = totalSteps > 0 ? stepNum >= totalSteps : reloadStep >= 3;
 
     // 3. Start or resume background translation immediately (coalesced by fileId)
     const jobPromise = startBackgroundTranslation(
@@ -326,10 +302,9 @@ async function handleSrtDownload(url, token, env, ctx) {
       existingTranslations
     );
 
-    // 4. Keep Track 1 / Reload 1 / Reload 2 instant (< 0.4s, zero video freeze) while showing
-    // live % progress. Only wait up to 14s on the final safety track (`?reload=3`) so even a
-    // 2,500+ cue movie is 100% guaranteed to land on real Hebrew subtitles!
-    if (reloadStep >= 3 && existingTranslations) {
+    // 4. Keep earlier steps instant (< 0.4s, zero video freeze) while showing live % & step count.
+    // Only wait up to 14s on the final safety track so even a 3-hour movie lands on real Hebrew subs!
+    if (isFinalStep && existingTranslations) {
       const finished = await Promise.race([
         jobPromise.then((res) => res),
         new Promise((resolve) => setTimeout(() => resolve(null), 14000)),
@@ -348,7 +323,7 @@ async function handleSrtDownload(url, token, env, ctx) {
       }
     }
 
-    return new Response(buildStatusSrt(partialProgress), {
+    return new Response(buildStatusSrt(partialProgress, stepNum, totalSteps), {
       status: 200,
       headers: {
         ...CORS_HEADERS,
