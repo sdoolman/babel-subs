@@ -165,11 +165,11 @@ export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
   // Only translate cues that haven't been translated in a prior checkpoint pass
   const pendingCues = uniqueCuesToTranslate.filter((c) => !translatedMap.has(c.id));
 
-  // Keep batches small (25-32 cues) so each Gemma 4 batch finishes in ~12-16s (never exceeding
-  // Cloudflare's 30s post-response `waitUntil` window). Cap at 32 batches per pass (< 50 subrequests).
-  const batchCap = Math.min(32, Math.max(20, preferredBatchSize));
+  // Keep batches fast (28-38 cues) so each Gemma 4 batch finishes in ~14-18s (never exceeding
+  // Cloudflare's 30s post-response `waitUntil` window). Cap at 35 batches per pass (< 50 subrequests).
+  const batchCap = Math.min(38, Math.max(25, preferredBatchSize));
   const allPendingBatches = partitionIntoSceneBatches(pendingCues, batchCap, 999);
-  const batchesThisPass = allPendingBatches.slice(0, 32);
+  const batchesThisPass = allPendingBatches.slice(0, 35);
 
   // 4. Execute batches with a HARD `Promise.race` deadline (`timeBudgetMs`, default 24000ms)
   // so we ALWAYS stop waiting with ~6s to spare and persist progress/final SRT to KV before
@@ -201,7 +201,7 @@ export async function adaptSrtToHebrew(rawEnglishSrt, env, options = {}) {
     }
   }
 
-  const workerCount = Math.min(Math.min(maxConcurrency, 18), Math.max(1, batchesThisPass.length));
+  const workerCount = Math.min(Math.min(maxConcurrency, 30), Math.max(1, batchesThisPass.length));
   if (batchesThisPass.length > 0) {
     await Promise.race([
       Promise.all(Array.from({ length: workerCount }, () => worker())),

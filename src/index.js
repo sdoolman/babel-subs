@@ -288,8 +288,38 @@ async function handleSrtDownload(url, token, env, ctx) {
       } catch (_) {}
     }
 
-    // 3. Start or resume background translation immediately (coalesced by fileId) & return instant status SRT
-    startBackgroundTranslation(url.origin, sourceInfo, env, ctx, existingTranslations);
+    const isReloadClick = url.searchParams.get("reload") === "1";
+
+    // 3. Start or resume background translation immediately (coalesced by fileId)
+    const jobPromise = startBackgroundTranslation(
+      url.origin,
+      sourceInfo,
+      env,
+      ctx,
+      existingTranslations
+    );
+
+    // 4. On Track 2 (`?reload=1`) when resuming a partial checkpoint on a long movie:
+    // Wait up to 14s for the final chunk to finish so CCwGTV/ExoPlayer NEVER gets trapped
+    // on a second "Translating..." screen (ExoPlayer caches both Track 1 & Track 2 URLs!).
+    if (isReloadClick && existingTranslations) {
+      const finished = await Promise.race([
+        jobPromise.then((res) => res),
+        new Promise((resolve) => setTimeout(() => resolve(null), 14000)),
+      ]);
+      if (finished && finished.srt) {
+        return new Response(finished.srt, {
+          status: 200,
+          headers: {
+            ...CORS_HEADERS,
+            "Content-Type": "application/x-subrip; charset=utf-8",
+            "Cache-Control": finished.isComplete
+              ? "public, max-age=31536000, immutable"
+              : "no-store, no-cache, must-revalidate",
+          },
+        });
+      }
+    }
 
     return new Response(buildStatusSrt(partialProgress), {
       status: 200,
